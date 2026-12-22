@@ -1,0 +1,23 @@
+[Unit]
+Description=Glimmer 1.5 30B ExLlamaV3 Super-Server (Linux Dual RTX 3080)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=llm
+Group=llm
+WorkingDirectory=/opt/glimmer-dual-3080-super/server
+Environment=MODEL_DIR=/opt/models/Muse-Glimmer-1.5-30B-exl3-4.0bpw
+Environment=DRAFT_MODEL_DIR=/opt/models/aktor-assistant-4.0bpw-mixed
+Environment=CUDA_HOME=/usr/local/cuda
+CPUAffinity=0-15
+Nice=-10
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+ExecStart=/opt/glimmer-dual-3080-super/scripts/launch-glimmer-super.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
