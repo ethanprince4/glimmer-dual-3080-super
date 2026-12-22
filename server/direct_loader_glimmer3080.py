@@ -650,7 +650,17 @@ def load_glimmer_dual3080(
             "free_mib": round(free_b / (1024 ** 2), 1),
             "total_mib": round(tot_b / (1024 ** 2), 1),
         }
-        require_headroom(free_b / (1 << 20), max_chunk_size, f"post-load GPU {i}")
+        # CUDA graph instantiation cannot evict the PyTorch caching allocator's
+        # unused blocks. The 32/20 split adds ~285 MiB of non-torch memory after
+        # load; leave 416 MiB per card for that growth and a driver margin.
+        # The cap is cumulative: include bytes already reserved for the weights
+        # and never relax a stricter limit supplied by the caller.
+        fraction = min(torch.cuda.get_per_process_memory_fraction(i),
+                       (resv_b + free_b - (416 << 20)) / tot_b)
+        budget_b = int(fraction * tot_b)
+        require_headroom((budget_b - resv_b) / (1 << 20), max_chunk_size, f"post-load torch budget GPU {i}")
+        torch.cuda.set_per_process_memory_fraction(fraction, i)
+        stats[f"cuda:{i}"]["torch_limit_mib"] = round(budget_b / (1 << 20), 1)
 
     if verbose:
         print(

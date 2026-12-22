@@ -601,6 +601,21 @@ class Model_LSMixin(ABC):
 
     def run_section(self, x: torch.Tensor, params: dict, a: int, b: int, prefill: bool) -> torch.Tensor:
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
+        if not prefill or not getattr(self, "glimmer_target", False) or ext.is_outer_graph_capture():
+            return self._run_section(x, params, a, b, prefill)
+
+        # A partial prompt page can hit any of the short decode shapes. Capturing
+        # those per layer on their second use consumes driver memory outside the
+        # torch allocator. Use the same raw BC attention/MLP kernels as an outer
+        # capture, on this stage's thread only. Decode keeps its hot graphs.
+        ext.set_outer_graph_capture(True)
+        try:
+            return self._run_section(x, params, a, b, prefill)
+        finally:
+            ext.set_outer_graph_capture(False)
+
+
+    def _run_section(self, x: torch.Tensor, params: dict, a: int, b: int, prefill: bool) -> torch.Tensor:
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
         if prefill:
