@@ -43,7 +43,7 @@
 struct BC_Attention
 {
     static constexpr int MAX_BSZ = 32;
-    static constexpr int MAX_QLEN = 16;
+    static constexpr int MAX_QLEN = 64;
     static constexpr int MAX_REGIMES = 3;   // QSA: dense / sparse; kv_conv: the three conv modes
 
     // Model config. hidden_size_padded > hidden_size when the model dim is not a multiple of
@@ -222,6 +222,7 @@ struct BC_Attention
         bool configured = false;
         int runs[2] = {0, 0};     // [0] = LoRA off (or none attached), [1] = LoRA on
         int in_form = -1;     // inputs of the runs so far: 0 one, 1 separate, 2 separate and stacked
+        bool pipe86 = false;  // latched before warmup, never switched under a captured graph
         int block_n = 0;
         int splits_cap = 0;   // grid height of the split kernel; the live split count is a
                               // runtime argument patched per call, extra splits idle
@@ -276,6 +277,7 @@ struct BC_Attention
         at::Tensor rel_st;       // (R, qh * d_rel) projected relative states
         at::Tensor rel;          // (R, qh, extent) relative bias table
         at::Tensor qsinks;       // (R, qh) fp32 sink logits
+        c10::optional<at::Tensor> tree_meta; // optional (2*q_len,) int32 tree [masks..., depths...] for k_split
 
         std::unique_ptr<Graph> graph[2];   // [0] base (no LoRA), [1] with LoRA (lazy)
     };
@@ -458,6 +460,14 @@ struct BC_Attention
         int programs,
         c10::optional<at::Tensor> xp,
         c10::optional<at::Tensor> yp
+    );
+
+    void set_slot_tree_meta
+    (
+        int bsz,
+        int q_len,
+        int regime,
+        at::Tensor tree_meta
     );
 
     // Attaches the QSA statics/kernels to an already-configured slot. Selection pieces are

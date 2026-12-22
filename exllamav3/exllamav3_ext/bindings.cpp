@@ -19,6 +19,11 @@
 #include "gdn.cuh"
 #include "add.cuh"
 #include "dflash2.cuh"
+#include "graph.cuh"
+#if !defined(USE_ROCM)
+    #include "async_p2p_bridge.cuh"
+    void register_glimmer_overfit_bindings(py::module_& m);
+#endif
 #include "attn_res.cuh"
 #include "markov_head.cuh"
 
@@ -98,6 +103,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("HAS_HGEMM_F16ACC") = cuda_only;     // hgemm_f16acc, hgemm_f16acc_status, hgemm_ragged
     m.attr("HAS_INT8_PREFILL") = true;          // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
     m.attr("HAS_DFLASH2") = true;               // dflash2_dynconv, dflash2_selector_walk, dflash2_topk
+    m.attr("HAS_BURST_HINTS") = true;           // fixed-graph device hint carrier (hint_match_len == -1)
+    m.attr("HAS_PIPE86") = cuda_only;           // astra86::pipe K=4 cp.async QKVG + linear pipeline
 
     m.def("stloader_read", &stloader_read, "stloader_read");
     m.def("stloader_open_file", &stloader_open_file, "stloader_open_file");
@@ -407,7 +414,53 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("dflash2_dynconv", &dflash2_dynconv, "dflash2_dynconv");
     m.def("dflash2_selector_walk", &dflash2_selector_walk, "dflash2_selector_walk");
-    m.def("dflash2_topk", &dflash2_topk, "dflash2_topk");
+    m.def("dflash2_selector_tree", &dflash2_selector_tree, "dflash2_selector_tree",
+          py::arg("unary"), py::arg("cands"), py::arg("gate"), py::arg("pred_cb"), py::arg("succ_cb"),
+          py::arg("anchor"), py::arg("temp_scale"), py::arg("tree_size"), py::arg("force_spine"),
+          py::arg("out_ids"), py::arg("out_parent"), py::arg("out_depth"), py::arg("out_tree_meta"),
+          py::arg("hint_tokens") = c10::nullopt, py::arg("hint_match_len") = 0);
+#if !defined(USE_ROCM)
+    m.def("dflash2_opt_tree_v3", &dflash2_opt_tree_v3, "Unified V3 OPT-Tree builder (ForkOPT + BayesSAM + TailLSE + Calib)",
+          py::arg("unary"), py::arg("cands"), py::arg("gate"), py::arg("pred_cb"), py::arg("succ_cb"),
+          py::arg("anchor"), py::arg("tail_lse"), py::arg("trails"), py::arg("trail_flags"),
+          py::arg("temperature"), py::arg("alpha"), py::arg("stop_tok0"), py::arg("stop_tok1"),
+          py::arg("force_spine"), py::arg("enable_fork_opt"), py::arg("enable_bayes_sam"),
+          py::arg("out_ids"), py::arg("out_parent"), py::arg("out_depth"), py::arg("out_tree_meta"),
+          py::arg("out_trace") = c10::nullopt);
+    m.def("dflash2_ze_margin_tree_v3", &dflash2_ze_margin_tree_v3, "Frontier 1 Zero-Entropy Sampler-Matched Margin OPT-Tree V3",
+          py::arg("unary"), py::arg("cands"), py::arg("gate"), py::arg("pred_cb"), py::arg("succ_cb"),
+          py::arg("anchor"), py::arg("tail_lse"), py::arg("tail_lse_inv_temp"),
+          py::arg("trails"), py::arg("trail_flags"),
+          py::arg("ze_seeds"), py::arg("ze_logit_scale"), py::arg("ze_inv_temp"), py::arg("ze_minp_log"),
+          py::arg("ze_top_k"), py::arg("ze_top_p"), py::arg("ze_inv_temp_filter"),
+          py::arg("ze_uncertainty"), py::arg("ze_drift"), py::arg("ze_fallback"),
+          py::arg("temperature"), py::arg("alpha"), py::arg("stop_tok0"), py::arg("stop_tok1"),
+          py::arg("force_spine"), py::arg("enable_fork_opt"), py::arg("enable_bayes_sam"),
+          py::arg("out_ids"), py::arg("out_parent"), py::arg("out_depth"), py::arg("out_tree_meta"),
+          py::arg("out_trace") = c10::nullopt);
+#endif
+    m.def("compact_kv_rows", &compact_kv_rows, "compact_kv_rows");
+    m.def("batched_verify_sample", &batched_verify_sample, "batched_verify_sample");
+    m.def("dflash2_topk", &dflash2_topk, "dflash2_topk",
+          py::arg("logits"), py::arg("vocab"), py::arg("scale"), py::arg("softcap"),
+          py::arg("values"), py::arg("indices"),
+          py::arg("out_tail_lse") = c10::nullopt, py::arg("lse_inv_temp") = 0.0);
+    m.def("set_outer_graph_capture", &exl3_set_outer_graph_capture, "set_outer_graph_capture");
+    m.def("is_outer_graph_capture", &exl3_is_outer_graph_capture, "is_outer_graph_capture");
+#if !defined(USE_ROCM)
+    m.def("async_bridge_init", &async_bridge_init, py::arg("max_taps") = 8, py::arg("max_bytes_per_slot") = 1048576);
+    m.def("async_bridge_reset", &async_bridge_reset);
+    m.def("async_bridge_send_slot", &async_bridge_send_slot, py::arg("slot"), py::arg("src"), py::arg("dst"));
+    m.def("async_bridge_wait_slot", &async_bridge_wait_slot, py::arg("slot"), py::arg("dst_device"));
+    m.def("async_bridge_wait_all", &async_bridge_wait_all, py::arg("num_slots"), py::arg("dst_device"));
+    m.def("async_bridge_p2p_audit", &async_bridge_p2p_audit, py::arg("src_dev") = 0, py::arg("dst_dev") = 1, py::arg("iters") = 100);
+
+    // Stage-3 Unified Phase-2 Overfit + Astra Track 1 CUDA kernels (registered in separate TU to stay under MSVC COFF section cap)
+    register_glimmer_overfit_bindings(m);
+#else
+    m.attr("HAS_GLIMMER_OVERFIT") = false;
+    m.attr("HAS_ASTRA86") = false;
+#endif
     m.def("cache_rotate", &cache_rotate, "cache_rotate");
     m.def("dspark_write_rows", &dspark_write_rows, "dspark_write_rows");
     m.def("paged_kv_cache_update", &paged_kv_cache_update, "paged_kv_cache_update");

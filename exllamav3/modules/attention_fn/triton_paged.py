@@ -15,6 +15,7 @@ from ...util.tensor import g_tensor_cache
 _HAS_GATHER = hasattr(tl, "gather")
 _QC_HAS_GATHER = tl.constexpr(_HAS_GATHER)
 _ROCM = tl.constexpr(ROCM)
+_PREFILL_FP16_ACC = os.environ.get("EXL3_PREFILL_FP16_ACC", "1") != "0"
 
 
 def _is_power_of_2(x: int) -> bool:
@@ -1159,6 +1160,7 @@ def _decode_split_body(
     D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
     D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
+    TREE_MASK: tl.constexpr = False,
 ):
     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
@@ -1217,6 +1219,14 @@ def _decode_split_body(
 
     q_abs_0 = total_k_len - q_len
     q_abs = q_abs_0 + row_q
+    if TREE_MASK:
+        # One [2, q_len] record per sequence; its block table and cache length are also local.
+        record = sinks + batch * (2 * q_len)
+        t_anc_mask = tl.load(record + row_q).to(tl.uint32)
+        t_depth = tl.load(record + q_len + row_q)
+        q_eff = q_abs_0 + t_depth
+    else:
+        q_eff = q_abs
     qk_scale_log2e = scale * 1.4426950408889634
 
     if D_REL > 0:
@@ -1311,10 +1321,17 @@ def _decode_split_body(
                 scores += bias.to(tl.float32) * 1.4426950408889634
 
         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
-        if CAUSAL and q_len > 1:
+        if TREE_MASK:
+            rel_k = offs_n[None, :] - q_abs_0
+            in_prefix = offs_n[None, :] < q_abs_0
+            # C12 / H1: Masked tail lanes must not issue an undefined shift by >= 32.
+            rel_clamped = tl.minimum(tl.maximum(rel_k, 0), q_len - 1)
+            in_tree = (rel_k >= 0) & (rel_k < q_len) & (((t_anc_mask[:, None] >> rel_clamped.to(tl.uint32)) & 1) != 0)
+            valid = valid & (in_prefix | in_tree)
+        elif CAUSAL and q_len > 1:
             valid = valid & (offs_n[None, :] <= q_abs[:, None])
         if WINDOW_LEFT >= 0:
-            valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
+            valid = valid & (offs_n[None, :] >= q_eff[:, None] - WINDOW_LEFT)
         if WINDOW_RIGHT >= 0 and not CAUSAL:
             valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
         scores = tl.where(valid, scores, -float("inf"))
@@ -1416,7 +1433,88 @@ def _paged_attn_decode_split_kernel(
     BLOCK_N: tl.constexpr,
 ):
     _decode_split_body(
-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16,
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, False,
+    )
+
+
+_tree_meta_bufs: dict[tuple[int, int], torch.Tensor] = {}
+_tree_meta_causal_bufs: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _make_causal_tree_meta(q_len: int, device: torch.device) -> torch.Tensor:
+    masks = []
+    for i in range(q_len):
+        m = (1 << (i + 1)) - 1
+        if m >= (1 << 31):
+            m -= (1 << 32)
+        masks.append(m)
+    depths = list(range(q_len))
+    return torch.tensor(masks + depths, dtype=torch.int32, device=device)
+
+
+def get_tree_meta(device: torch.device | int, q_len: int = 16) -> torch.Tensor:
+    """Static per-(device, q_len) buffer of 2*q_len int32s: [0..q_len-1] = uint32 ancestor mask,
+    [q_len..2*q_len-1] = depth. Initialized to standard causal lower-triangular mask."""
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    idx = dev.index if dev.index is not None else 0
+    key = (idx, q_len)
+    buf = _tree_meta_bufs.get(key)
+    if buf is None:
+        with torch.inference_mode(False):
+            buf = _make_causal_tree_meta(q_len, dev)
+            _tree_meta_bufs[key] = buf
+            _tree_meta_causal_bufs[key] = buf.clone()
+    return buf
+
+
+def reset_tree_meta(device: torch.device | int, q_len: int = 16):
+    """Restore the static per-(device, q_len) tree_meta buffer back to standard causal triangle."""
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    idx = dev.index if dev.index is not None else 0
+    key = (idx, q_len)
+    buf = _tree_meta_bufs.get(key)
+    if buf is not None:
+        buf.copy_(_tree_meta_causal_bufs[key], non_blocking=True)
+
+
+@triton.jit
+def _paged_attn_decode_split_kernel_tree(
+    q,
+    k_cache,
+    v_cache,
+    block_table,
+    cache_seqlens,
+    out,
+    partial_o,
+    partial_ml,
+    k_scales,
+    v_scales,
+    h32,
+    split_len,
+    num_pages_per_seq,
+    num_splits,
+    sinks,
+    QCK: tl.constexpr,
+    QCV: tl.constexpr,
+    q_len: tl.constexpr,
+    kv_append_len: tl.constexpr,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    HD_PAD: tl.constexpr,
+    scale: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    WINDOW_LEFT: tl.constexpr,
+    WINDOW_RIGHT: tl.constexpr,
+    SOFTCAP: tl.constexpr,
+    FINAL: tl.constexpr,
+    HAS_SINKS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    _decode_split_body(
+        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, True,
     )
 
 
@@ -1631,13 +1729,14 @@ def decode_row_layout(q_len: int, group_size: int, hd_pad: int) -> tuple[int, in
     """(BLOCK_ROWS, row blocks per kv head) for the decode split / combine kernels.
 
     A kv head's rows are its q_len * group_size (query position, sibling q head) pairs, packed densely
-    and cut into programs of up to 32 rows, each of which reads and dequantizes the head's K/V tiles
-    once. (Padding query positions up to a power of two and giving a program 16 / that many heads used
-    to split a 6-head group across three programs for a 5-token verify step, tripling the tile work.)
-    32 rows pays off at every head_dim up to 256 on Ampere, Blackwell and RDNA3 alike, the fp32
-    accumulator notwithstanding, since the tile loads dominate; at least 16 rows, the dots' minimum."""
+    and cut into programs of up to 32 rows (or 64 rows when EXL3_TRITON_BR64=1 / EXL3_GLIMMER_TC_ATTN=1,
+    halving KV DRAM reads on Glimmer GQA=16 and reading Aktor GQA=4 KV once)."""
+    from ...util.glimmer_overfit_glue import flag_tc_attn
     rows = q_len * group_size
-    block_rows = max(16, min(32, triton.next_power_of_2(rows)))
+    br64_env = os.environ.get("EXL3_TRITON_BR64")
+    use_br64 = (br64_env != "0") if br64_env is not None else flag_tc_attn()
+    max_br = 64 if (not _ROCM and hd_pad <= 128 and use_br64) else 32
+    block_rows = max(16, min(max_br, triton.next_power_of_2(rows)))
     return block_rows, triton.cdiv(rows, block_rows)
 
 
@@ -1679,6 +1778,7 @@ def paged_attn_triton_decode(
     num_stages: int | None = None,
     rel_bias: torch.Tensor | None = None,   # (bsz, q_len, q_heads, extent), see AttnArgs.rel_bias; sinks may
                                             # then also be per query, (bsz, q_len, q_heads)
+    tree_meta: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Flash-decoding paged attention for short queries: the kv sequence is split across
     programs (sized from the block table, so no host sync on cache_seqlens) and reduced in a
@@ -1710,8 +1810,8 @@ def paged_attn_triton_decode(
     if qc is not None and head_dim % 32 != 0:
         raise ValueError("quantized caches need head_dim to be a multiple of 32")
     hd_pad = triton.next_power_of_2(head_dim)   # tile width; non-power-of-two dims are zero-padded
-    if q_len > 16:
-        raise ValueError("paged_attn_triton_decode supports q_len <= 16")
+    if q_len > 64:
+        raise ValueError("paged_attn_triton_decode supports q_len <= 64")
 
     kv_append_len = pre_appended_len
     if k is not None or v is not None:
@@ -1735,7 +1835,32 @@ def paged_attn_triton_decode(
     )
     per_query = sink_rows or rel_extent > 0
     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+    if tree_meta is not None and (
+        not causal or per_query or has_sinks or kv_append_len != q_len
+        or tree_meta.device != q.device or tree_meta.dtype != torch.int32
+        or not tree_meta.is_contiguous() or tree_meta.numel() < 2 * bsz * q_len
+    ):
+        raise ValueError("bad packed attention metadata")
+    tree_env_raw = os.environ.get("EXL3_DFLASH2_TREE", "0")
+    tree_env_on = (
+        tree_env_raw not in ("0", "", "false", "False")
+        or os.environ.get("EXL3_OPT_TREE", "0") not in ("0", "", "false", "False")
+        or os.environ.get("EXL3_DFLASH2_OPT_TREE", "0") not in ("0", "", "false", "False")
+    )
+    tree_qlen_ok = (q_len == 16) or (tree_env_raw == "32" and q_len == 32)
+    use_tree = tree_meta is not None or (
+        tree_env_on
+        and bsz == 1 and tree_qlen_ok
+        and causal
+        and not per_query
+        and not has_sinks
+    )
+    if use_tree:
+        split_kernel = _paged_attn_decode_split_kernel_tree
+        sinks_split = tree_meta if tree_meta is not None else get_tree_meta(q.device, q_len)
+    else:
+        split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
+        sinks_split = sinks
 
     if qc is not None:
         k_scales, v_scales, qck, qcv = qc
@@ -1789,7 +1914,7 @@ def paged_attn_triton_decode(
         args = (
             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
             k_scales, v_scales, h32,
-            split_len, num_pages_per_seq, splits, sinks,
+            split_len, num_pages_per_seq, splits, sinks_split,
         ) + ((rel, rel_bank) if per_query else ()) + (
             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
             page_size, head_dim, hd_pad, float(softmax_scale),
@@ -1800,7 +1925,7 @@ def paged_attn_triton_decode(
 
     with torch.cuda.device(q.device):
         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
+                    window_right >= 0, has_sinks, use_tree, num_warps, num_stages, candidates[0]) + \
                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
         block_n = pick_config(
             q.device, "paged_attn_decode", pick_key, candidates,
@@ -1833,7 +1958,7 @@ def fn_triton_paged_attn_decode(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.is_varlen() or
         not args.has_kv_cache() or
-        args.q_len > 16 or
+        args.q_len > 64 or
         args.dim > 512 or
         args.q.dtype != torch.float16 or
         args.k_cache.dtype != torch.float16
@@ -1890,6 +2015,7 @@ def _paged_attn_prefill_inner(
     BLOCK_N: tl.constexpr,
     REL_EXTENT: tl.constexpr,  # > 0: add rel[row, d] to the logit of the key d positions back, d < REL_EXTENT
     WIDE_INDEX: tl.constexpr = False,
+    FP16_ACC: tl.constexpr = False,
 ):
     """One pass over kv tiles [n_start, n_end). With MASKED = False the tiles are known to be
     fully inside the causal/window region for every row and all bounds/mask logic is skipped.
@@ -1960,11 +2086,14 @@ def _paged_attn_prefill_inner(
                 else:
                     k_tile = tl.load(k_ptrs)
 
-        scores = tl.dot(q_tile, k_tile)
-        if SOFTCAP > 0.0:
-            scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+        if FP16_ACC:
+            scores = tl.dot(q_tile, k_tile, out_dtype = tl.float16).to(tl.float32)
         else:
-            scores = scores * qk_scale_log2e
+            scores = tl.dot(q_tile, k_tile)
+            if SOFTCAP > 0.0:
+                scores = (2.0 / (1.0 + tl.exp2(scores * (-2.0 * qk_scale_log2e / SOFTCAP))) - 1.0) * (SOFTCAP * 1.4426950408889634)
+            else:
+                scores = scores * qk_scale_log2e
         if REL_EXTENT > 0:
             # (log2 domain, as the scores)
             dist = q_abs[:, None] - offs_n[None, :]
@@ -2038,7 +2167,10 @@ def _paged_attn_prefill_inner(
                 else:
                     v_tile = tl.load(v_ptrs)
         acc *= alpha[:, None]
-        acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
+        if FP16_ACC:
+            acc += tl.dot(p.to(v_tile.dtype), v_tile, out_dtype = tl.float16).to(tl.float32)
+        else:
+            acc = tl.dot(p.to(v_tile.dtype), v_tile, acc)
         m = m_new
     return acc, m, l
 
@@ -2089,6 +2221,7 @@ def _paged_attn_prefill_kernel(
     BLOCK_N: tl.constexpr,
     SINK_ROWS: tl.constexpr,   # sinks hold one logit per (batch, query, q head) instead of one per q head
     REL_EXTENT: tl.constexpr,  # > 0: relative bias on the logits of the REL_EXTENT nearest keys (rel)
+    FP16_ACC: tl.constexpr = False,
 ):
     """FA2-style prefill over the paged cache: BLOCK_M query rows of one head per program;
     unmasked interior kv tiles take a maskless fast path, only the causal boundary and the
@@ -2165,6 +2298,8 @@ def _paged_attn_prefill_kernel(
 
     q_abs = total_k_len - q_len + offs_m
     qk_scale_log2e = scale * 1.4426950408889634
+    if FP16_ACC:
+        q_tile = (q_tile.to(tl.float32) * qk_scale_log2e).to(tl.float16)
     if WIDE_INDEX:
         rel_row = ((batch * q_len + offs_m).to(tl.int64) * n_q_heads + q_head) * REL_EXTENT
     else:
@@ -2206,7 +2341,7 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, tl.minimum(s_hi, past), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         n_new = tl.maximum(s_lo, past)
         if CAUSAL and HAS_WINDOW_LEFT:
@@ -2221,26 +2356,26 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_new, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         else:
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_new, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
     elif NEW_KV == 2:
         # Cache known empty: same structure as the cache path, reading the contiguous source
@@ -2255,19 +2390,19 @@ def _paged_attn_prefill_kernel(
                     q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                     offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                     n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                    False, True, BLOCK_N, 0,
+                    False, True, BLOCK_N, 0, False, FP16_ACC,
                 )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         elif CAUSAL and HAS_WINDOW_LEFT:
             n_in = tl.minimum(
@@ -2278,19 +2413,19 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         elif not CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
             n_full = s_lo + (tl.maximum(s_hi - s_lo, 0) // BLOCK_N) * BLOCK_N
@@ -2298,20 +2433,20 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, n_full, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, True, BLOCK_N, REL_EXTENT,
+                False, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, n_full, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
         else:
             acc, m, l = _paged_attn_prefill_inner(
                 q_tile, acc, m, l, k_new_b, v_new_b, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, 0, 0, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                True, True, BLOCK_N, REL_EXTENT,
+                True, True, BLOCK_N, REL_EXTENT, False, FP16_ACC,
             )
     elif CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = tl.maximum(((q_abs_min + 1) // BLOCK_N) * BLOCK_N, 0)
@@ -2324,19 +2459,19 @@ def _paged_attn_prefill_kernel(
                 q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
                 offs_n_base, s_lo, n_near, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
                 n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-                False, False, BLOCK_N, 0, WIDE_INDEX,
+                False, False, BLOCK_N, 0, WIDE_INDEX, FP16_ACC,
             )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_near, tl.minimum(n_full, s_hi), q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, tl.maximum(n_full, s_lo), s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
     elif CAUSAL and HAS_WINDOW_LEFT:
         n_in = tl.minimum(
@@ -2347,19 +2482,19 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, n_in, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_in, n_out, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_out, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
     elif not CAUSAL and not HAS_WINDOW_LEFT and not HAS_WINDOW_RIGHT:
         n_full = s_lo + (tl.maximum(s_hi - s_lo, 0) // BLOCK_N) * BLOCK_N
@@ -2367,20 +2502,20 @@ def _paged_attn_prefill_kernel(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, n_full, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            False, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, n_full, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
     else:
         acc, m, l = _paged_attn_prefill_inner(
             q_tile, acc, m, l, k_cache, v_cache, block_table_b, k_scales, v_scales, kv_head,
             offs_n_base, s_lo, s_hi, q_abs, valid_row, qk_scale_log2e, total_k_len, rel, rel_row,
             n_kv_heads, page_size, head_dim, HD_PAD, QCK, QCV, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, HAS_WINDOW_LEFT, HAS_WINDOW_RIGHT, SOFTCAP,
-            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX,
+            True, False, BLOCK_N, REL_EXTENT, WIDE_INDEX, FP16_ACC,
         )
 
     if IS_SPLIT:
@@ -3195,19 +3330,38 @@ def paged_attn_triton_prefill(
         _window_prefill_ok(q, q_len, window_left, window_right, softcap, has_sinks)
     ):
         from .torch import sdpa_prefill_paged
-        if k is not None and kv_append_len:
-            _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, block_table.shape[1], bsz,
-                             kv_append_len, n_kv_heads, page_size, head_dim)
-        return sdpa_prefill_paged(q, k_cache, v_cache, block_table, cache_seqlens, kv_append_len, causal,
-                                  softmax_scale, out)
+        with torch.cuda.device(q.device):
+            if k is not None and kv_append_len:
+                _paged_kv_update(k, v, k_cache, v_cache, block_table, cache_seqlens, block_table.shape[1], bsz,
+                                 kv_append_len, n_kv_heads, page_size, head_dim)
+            return sdpa_prefill_paged(q, k_cache, v_cache, block_table, cache_seqlens, kv_append_len, causal,
+                                      softmax_scale, out)
 
     # Tile configs by head_dim, sized for ~100 KB of smem. Four warps over a 64-row tile keep
     # each warp on whole 16-row MMA tiles; eight warps split the rows below that granularity
     # and stall the dots (issue #384). Blackwell prefers narrower kv tiles and a third stage
     # (HIP reports the gfx generation as the major version, so the threshold only applies to CUDA)
-    blackwell = not ROCM and device_capability(q.device)[0] >= 10
+    cc = device_capability(q.device) if not ROCM else (0, 0)
+    blackwell = not ROCM and cc[0] >= 10
+    # Consumer Ampere/Ada/Blackwell (sm_86, sm_89, sm_120) run f16->f16 MMA at 2x the throughput
+    # of f16->f32 MMA (datacenter sm_80/sm_90 run f16->f32 at full rate). Pre-scale q_tile by
+    # qk_scale_log2e and accumulate per-tile fp16 PV into the fp32 acc.
+    fp16_acc = (
+        _PREFILL_FP16_ACC
+        and not ROCM
+        and (cc in ((8, 6), (8, 9)) or cc[0] >= 12)
+        and q.dtype == torch.float16
+        and qc is None
+        and hd_pad <= 128
+        and (softcap or 0.0) == 0.0
+        and rel_extent == 0
+        and q_len >= 512
+    )
     if hd_pad <= 128:
-        cfg = (128, 32, 4, 3) if blackwell else (128, 32, 4, 2)
+        if fp16_acc:
+            cfg = (128, 64, 8, 3)
+        else:
+            cfg = (128, 32, 4, 3) if blackwell else (128, 32, 4, 2)
     elif hd_pad <= 256:
         cfg = (64, 32, 4, 2)
     else:
@@ -3344,7 +3498,7 @@ def paged_attn_triton_prefill(
             num_pages_, page_size, head_dim, hd_pad, float(softmax_scale),
             bool(causal), int(window_left), int(window_right),
             window_left >= 0, window_right >= 0, float(softcap or 0.0),
-            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent,
+            has_sinks, wide_index, block_m, block_n, sink_rows, rel_extent, fp16_acc,
         )
         return grid, args, num_warps, num_stages, q_blocks, splits, partial_o, partial_ml, block_m, wide_index
 
@@ -3354,7 +3508,7 @@ def paged_attn_triton_prefill(
         # whose candidates split differently
         split_tiles = tuple(kv_splits(m, num_pages_per_seq) > 1 for m in sorted({c[0] for c in candidates}))
         pick_key = (head_dim, hd_pad, qck, qcv, new_kv_mode, bool(causal), window_left >= 0,
-                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None) + \
+                    window_right >= 0, has_sinks, stock, split_tiles, staging_slices is not None, fp16_acc) + \
                    ((sink_rows, rel_extent) if sink_rows or rel_extent else ())
         def probe(cfg):
             if staging_slices is None:
@@ -3519,7 +3673,7 @@ def fn_triton_paged_attn_prefill(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.is_varlen() or
         not args.has_kv_cache() or
-        args.q_len <= 16 or
+        args.q_len <= 64 or
         args.dim > 512 or
         args.q.dtype != torch.float16 or
         args.k_cache.dtype != torch.float16
@@ -3860,7 +4014,7 @@ def fn_triton_varlen_attn(args: AttnArgs) -> torch.Tensor | None:
 def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.q_cache is None or
-        args.q_len > 16 or
+        args.q_len > 64 or
         args.dim > 512 or
         args.dim % 32 != 0 or
         args.q.dtype != torch.float16 or
@@ -3889,7 +4043,7 @@ def fn_triton_paged_attn_decode_qc(args: AttnArgs) -> torch.Tensor | None:
 def fn_triton_paged_attn_prefill_qc(args: AttnArgs) -> torch.Tensor | None:
     if (
         args.q_cache is None or
-        (args.q_len <= 16 and not args.non_causal_spans) or
+        (args.q_len <= 64 and not args.non_causal_spans) or
         args.dim > 512 or
         args.dim % 32 != 0 or
         args.q.dtype != torch.float16

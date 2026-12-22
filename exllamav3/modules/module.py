@@ -2,7 +2,10 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import torch
 from ..util.device_copy import to_device
+from ..ext import exllamav3_ext as ext
 import os
+
+_async_bridge_enable = os.environ.get("EXL3_ASYNC_BRIDGE", "1") != "0"
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..model.config import Config
@@ -121,6 +124,22 @@ class Module(ABC):
 
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
         if x.device != self.device:
+            # Dual-GPU Windows WDDM fast path: async portable-pinned DMA bridge on dedicated
+            # copy streams (zero CPU sync, lets host keep queuing GPU 1 work behind GPU 0 compute!)
+            if (
+                _async_bridge_enable
+                and not params.get("autosplit_measure")
+                and x.device.type == "cuda"
+                and self.device is not None
+                and self.device.type == "cuda"
+                and x.device.index != self.device.index
+                and x.numel() * x.element_size() <= (4 << 20)
+                and hasattr(ext, "async_bridge_send_slot")
+            ):
+                dst = torch.empty_like(x, device = self.device)
+                ext.async_bridge_send_slot(7, x.contiguous(), dst)
+                ext.async_bridge_wait_slot(7, self.device.index)
+                return dst
             # Pinned CPU sources (e.g. the generator's staged input IDs) upload without
             # blocking the host; the copy is stream-ordered ahead of the consuming kernels.
             # Device-to-device moves go through to_device, which bounces them via host memory

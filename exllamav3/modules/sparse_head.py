@@ -616,6 +616,13 @@ class SparseHead:
         likewise leaves out target pre_scale (output_multiplier) when the drafter expects bare linear logits;
         vocab_size filters out padding columns if the subset was built against a padded vocabulary
         """
+        from ..util.glimmer_overfit_glue import sparse_head_topk16_overfit
+        fast = sparse_head_topk16_overfit(
+            self, ext, x, k, scale = scale, softcap = softcap,
+            head_softcap = head_softcap, head_pre_scale = head_pre_scale, vocab_size = vocab_size,
+        )
+        if fast is not None:
+            return fast
         shape = x.shape[:-1]
         n = self.n_active
         logits = self._logits(x.reshape(-1, x.shape[-1]))[:, :n]

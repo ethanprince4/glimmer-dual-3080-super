@@ -862,12 +862,12 @@ class SlidingAttention(Module):
         use_lora = params.get("use_lora", True)
 
         if (
-            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
+            self.multi_qkv is not None and bsz * q_len <= 64 and not (use_lora and self._lora_qkvg)
         ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
-        if self.multi_qg is None or bsz * q_len > 32:
+        if self.multi_qg is None or bsz * q_len > 64:
             q = self.q_proj.forward(x, params)
             if self.g_proj:
                 g = self.g_proj.forward(x, params)
@@ -911,7 +911,7 @@ class SlidingAttention(Module):
                 self.q_proj.apply_lora(xf, q.view(bsz * q_len, -1))
                 self.g_proj.apply_lora(xf, g.view(bsz * q_len, -1))
 
-        if self.multi_kv is None or bsz * q_len > 32:
+        if self.multi_kv is None or bsz * q_len > 64:
             k = self.k_proj.forward(x, params)
             v = self.v_proj.forward(x, params)
 
@@ -1110,6 +1110,9 @@ class SlidingAttention(Module):
         """Per-row page shift when the window run reaches the end of the state buffer, cached
         per-slot block table, and the in-state sequence lengths for a decode step. The lengths are
         the same for every layer with this state size, so a step uploads them once per device."""
+        if "_native_swa" in params:
+            # Only the single-slot graph adapter supplies these device views.
+            return params["_native_swa"]
         S = self.kv_state_size
         pps = S // PAGE_SIZE
         positions_l = []
@@ -1163,9 +1166,14 @@ class SlidingAttention(Module):
             rsl = rsg[0].cache.get_recurrent_layer(layer_instance)
         # One graph instance per state layer and input form
         key = id(rsl) if xk is None else (id(rsl), split_form(x, xk, xv))
+        tree = params.get("packed_tree")
+        if tree is not None:
+            key = (key, tree.buffers[x.device].data_ptr())
         bca = self.bc_attn.get(key)
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_swa(self, rsl, split_inputs = xk is not None) or False)
+            if bca and tree is not None:
+                bca.packed_meta = tree.buffers[x.device]
         if bca is False:
             return None
 
@@ -1176,8 +1184,11 @@ class SlidingAttention(Module):
 
         k_states, v_states = rsl.get_state_tensors()
         bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)
-        return bca.step(x, cache_seqlens, bt, position, positions, position_ids, inv_freq, causal = causal,
-                        xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras)
+        out = bca.step(x, cache_seqlens, bt, position, positions, position_ids, inv_freq, causal = causal,
+                       xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras)
+        if out is None and tree is not None:
+            params["_packed_swa_prepared"] = (bt, cache_seqlens)
+        return out
 
 
     def decode_flash_attn_nc(
@@ -1245,6 +1256,9 @@ class SlidingAttention(Module):
         seqlen: int,
         params: dict,
     ):
+        if "packed_tree" in params:
+            from ..generator.packed_tree import attention
+            return attention(self, x, params, sliding=True)
         position = params.get("position", 0)
         positions = get_for_device(params, "positions", self.device, None)
         position_ids = get_for_device(params, "position_ids", self.device, None)
@@ -1264,6 +1278,9 @@ class SlidingAttention(Module):
                 o = self.bc_swa_step(x, rsg, params, seqlen, causal = causal)
                 if o is not None:
                     return o
+
+        if "_native_swa" in params:
+            raise RuntimeError("native Tree-16 requires BC SWA, not host-planned fallback")
 
         # Recurrent state: a short contiguous fp16 K/V span per sequence, viewed as a paged
         # cache (kv_state_size is a multiple of the page size) so the batch runs as one kernel
@@ -1376,7 +1393,18 @@ class SlidingAttention(Module):
         def pad(z):
             return (z + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE
 
-        if not force_prefill and seqlen <= 16 and not non_causal_spans:
+        if "_page_swa" in params:
+            # pg_prepare made room for exactly one more page on every layer.
+            if bsz != 1 or seqlen != PAGE_SIZE or not causal or non_causal_spans or cur_pos is not None:
+                raise RuntimeError("incompatible page capture (disable SWA sub-chunking)")
+            bt, cache_seqlens = params["_page_swa"]
+            o = paged_attn_triton_prefill(
+                q, k, v, k_pages, v_pages, bt, cache_seqlens, causal = True,
+                softmax_scale = self.sm_scale, window_size = (sw, self.window_right),
+                softcap = self.logit_softcapping, sinks = sinks, rel_bias = rel_bias,
+                max_kv_len = S,
+            )
+        elif not force_prefill and seqlen <= 64 and not non_causal_spans:
             # Decode: append into the state (shifting it left first on the rare step where the
             # window run reaches the end of the buffer) and attend over the pages
             bt, cache_seqlens = self._decode_state_prep(rsg, k_states, v_states, seqlen, params)

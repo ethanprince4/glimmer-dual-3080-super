@@ -7,6 +7,7 @@ from ...model.model_tp_fn import mp_model_forward_embedding
 from ...modules import Module, Linear, RMSNorm
 from ...util.rope import RopeSettings, RoPE
 from ...util.tensor import get_for_device, to2
+from ...util.glimmer_overfit_glue import flag_fused_norms, DFlashStaticMaskEmbed
 
 class DFlashInputLayer(Module):
 
@@ -105,6 +106,7 @@ class DFlashInputLayer(Module):
     @override
     def unload(self):
         self.mask_embedding = None
+        self._static_mask = None
         super().unload()
 
 
@@ -119,9 +121,17 @@ class DFlashInputLayer(Module):
         out_dtype: torch.dtype | None = None
     ):
         bsz, seqlen = x.shape
+        attached = self.attached_model()
+        if (
+            flag_fused_norms() and bsz == 1 and seqlen == 1 and not attached.loaded_tp
+            and self.device is not None and torch.device(self.device).type == "cuda"
+        ):
+            sm = getattr(self, "_static_mask", None)
+            if sm is None or sm.device != torch.device(self.device):
+                sm = self._static_mask = DFlashStaticMaskEmbed(self, attached, self.device)
+            return sm.embed_anchor_only(x, params)
         noise_mask = torch.full((bsz, self.native_draft_len - 1), self.mask_token_id, dtype = torch.long)
         x = torch.cat((x, noise_mask), dim = -1)
-        attached = self.attached_model()
         if not attached.loaded_tp and self.embed_modules == 1:
             x = attached.modules[0].forward(x, params)
         elif not attached.loaded_tp:

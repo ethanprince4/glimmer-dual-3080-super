@@ -170,6 +170,12 @@ public:
 };
 
 
+// Thread-local flag set during whole-stage (per-GPU mega-graph) CUDA Graph capture so
+// inner per-layer BC_Attention / BC_GatedMLP blocks emit raw kernels directly onto the
+// capturing stream instead of starting nested inner graph captures or replaying inner execs.
+void exl3_set_outer_graph_capture(bool active);
+bool exl3_is_outer_graph_capture();
+
 // Keep capture lifetime on the same thread/device as the launch sequence.
 // All native capture callers use this scope, including failures in run_gr.
 class GraphCapture

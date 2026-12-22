@@ -10,6 +10,12 @@ from ..tokenizer.tokenizer import Tokenizer
 from ..constants import PAGE_SIZE
 from ..util import cuda_sync_active
 from ..ext import exllamav3_ext as ext
+from ..util.glimmer_overfit_glue import (
+    flag_fused_norms,
+    flag_verify_head,
+    classify_verify_sampler,
+    GlimmerPinnedTreeController,
+)
 
 logger = logging.getLogger(__name__)
 from ..util.memory import malloc_trim
@@ -362,7 +368,7 @@ class Generator:
                 pin_memory = True
             )
             self.draft_ids_pinned = torch.empty(
-                (max_batch_size, self.max_draft_tokens),
+                (max_batch_size, max(self.max_draft_tokens, 63)),
                 dtype = torch.long,
                 pin_memory = True
             )
@@ -482,6 +488,11 @@ class Generator:
         # leaving the calibrator inert
         self.draft_calibrator = None
         self._draft_conf_round = None
+        self._dflash2_tree_round = None
+        self._tree_compact_global_cache = None
+        self._tree_compact_swa_cache = {}
+        self._tree_devices = None
+        self._pingpong = None
         if self.dynamic_draft and self.draft_model is not None:
             if draft_confidence is None:
                 low_step_cost = (
@@ -663,6 +674,8 @@ class Generator:
         Abort all active and pending jobs
         """
 
+        if getattr(self, "_pingpong", None) is not None and self._pingpong.has_inflight:
+            self._pingpong.drain_and_abort()
         num_jobs = self.num_remaining_jobs()
         for job in self.active_jobs + self.pending_jobs:
             job.deallocate_pages()
@@ -721,6 +734,9 @@ class Generator:
         cancellation drains the generator completely, the page table is defragmented immediately because no active
         block tables still depend on the current physical page ordering.
         """
+
+        if getattr(self, "_pingpong", None) is not None and self._pingpong.has_inflight:
+            self._pingpong.drain_before_cancel(job)
 
         num_jobs = self.num_remaining_jobs()
 
@@ -819,6 +835,14 @@ class Generator:
             "Draft cache tensors were never allocated. Construct the draft Cache BEFORE calling draft_model.load()"
 
         results = []
+        if getattr(self, "_pingpong", None) is not None:
+            if self._pingpong.deferred_results:
+                results.extend(self._pingpong.take_deferred_results())
+            _pp_has_free = len(self.active_jobs) < getattr(self, "max_batch_size", len(self.active_jobs) + 1)
+            if self._pingpong.has_inflight and (
+                (self.pending_jobs and _pp_has_free) or any(not j.is_prefill_done() for j in self.active_jobs)
+            ):
+                self._pingpong.drain_clean(results)
         self.iterate_start_jobs(results)
 
         # Perform one round of prefill. While some active job is already generating, prompt ingestion shares
@@ -862,14 +886,82 @@ class Generator:
             if self.pipeline.busy and any(job.is_prefill_done() for job in self.active_jobs):
                 self.pipeline.flush()
             self.reap_pipeline_failures(results)
-
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
         self._mtp_stepped = False
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
+        # Stage-5 Dual-Lane Ping-Pong Fleet (multi-agent, EXL3_PINGPONG_FLEET=1)
+        from .pingpong_fleet import PingPongFleetCoordinator, pingpong_enabled
+        if self.draft_model and self.dflash_draft and draft_window > 0 and pingpong_enabled():
+            if len(self.active_jobs) >= 2 and getattr(self, "_native_tree_engine", None) is not None:
+                try:
+                    from .native_tree import suspend as _native_suspend
+                except ImportError:
+                    from native_tree import suspend as _native_suspend
+                _native_suspend(self)
+            if self._pingpong is None:
+                self._pingpong = PingPongFleetCoordinator(self)
+            if self._pingpong.try_step(results, draft_window):
+                return self._iteration_results(results)
+        elif getattr(self, "_pingpong", None) is not None and self._pingpong.has_inflight:
+            self._pingpong.drain_clean(results)
         round_start = None
         if self.sparse_head is not None and draft_window > 0:
             self._sparse_flag = self.sparse_head.round_flag()
             round_start = time.perf_counter()
+        # Stage-4 Native C++ Decode Driver / Frontier-3 Burst Graph (C14 / H8 / H9 / H10).
+        # Strictly single-job (len(active_jobs) == 1); automatically yields to packed_tree /
+        # pingpong_fleet when len(active_jobs) > 1. Respects EXL3_NATIVE_PREFER_OVER_OPT
+        # (default 0) so EXL3_OPT_TREE=1 is never silently disabled unless explicitly preferred.
+        _burst_steps_raw = os.environ.get("EXL3_BURST_STEPS", "").strip()
+        try:
+            _burst_steps_val = int(_burst_steps_raw) if _burst_steps_raw else 0
+        except ValueError:
+            _burst_steps_val = 0
+        _burst_on = (
+            os.environ.get("EXL3_BURST_MODE") == "1"
+            or (os.environ.get("EXL3_BURST_MODE") != "0" and _burst_steps_val > 1)
+        )
+        _native_on = (
+            os.environ.get("EXL3_NATIVE_DRIVER") == "1"
+            or os.environ.get("EXL3_NATIVE_TREE") == "1"
+            or _burst_on
+        )
+        _opt_tree_on = (
+            os.environ.get("EXL3_OPT_TREE", "0") not in ("0", "", "false", "False")
+            or os.environ.get("EXL3_DFLASH2_OPT_TREE", "0") not in ("0", "", "false", "False")
+        )
+        _native_prefer_opt = os.environ.get("EXL3_NATIVE_PREFER_OVER_OPT", "0") not in ("0", "", "false", "False")
+        if len(self.active_jobs) != 1 and getattr(self, "_native_tree_engine", None) is not None:
+            if getattr(self._native_tree_engine, "shadow_enabled", False):
+                try:
+                    from .native_tree import suspend as _native_suspend_sh
+                except ImportError:
+                    from native_tree import suspend as _native_suspend_sh
+                _native_suspend_sh(self)
+        if _native_on and (not _opt_tree_on or _native_prefer_opt) and len(self.active_jobs) == 1:
+            self._clear_stale_packed_meta_for_native()
+            if _burst_on:
+                try:
+                    from .burst_model import try_iterate as _native_try_iterate
+                except ImportError:
+                    from burst_model import try_iterate as _native_try_iterate
+            else:
+                try:
+                    from .native_tree import try_iterate as _native_try_iterate
+                except ImportError:
+                    from native_tree import try_iterate as _native_try_iterate
+            if _native_try_iterate(self, results, draft_window):
+                return self._iteration_results(results)
+        elif getattr(self, "_native_tree_engine", None) is not None:
+            # More than one job: park the engine for the next single job. Native path off: it is never used again
+            try:
+                from .native_tree import close as _native_close, suspend as _native_suspend
+            except ImportError:
+                from native_tree import close as _native_close, suspend as _native_suspend
+            if _native_on and len(self.active_jobs) != 1:
+                _native_suspend(self)
+            else:
+                _native_close(self)
         if self.draft_model and draft_window > 0:
             if self.solospec_draft:
                 draft_tokens = self.iterate_draftmodel_solospec_gen(results, draft_window)
@@ -898,7 +990,7 @@ class Generator:
                 self._decode_hot = True
 
         # Long suffix-match draft over the regular one, when a job is repeating its context
-        if self.hybrid_draft_tokens:
+        if self.hybrid_draft_tokens and self._dflash2_tree_round is None:
             draft_tokens = self.iterate_hybrid_gen(
                 draft_tokens, self.row_limited(self.hybrid_draft_tokens)
             )
@@ -915,6 +1007,19 @@ class Generator:
             drafted = draft_tokens.shape[-1]
             self.sparse_head.note_round(time.perf_counter() - round_start, drafted, drafted if self.mtp_draft else 1)
 
+        return self._iteration_results(results)
+
+    def _clear_stale_packed_meta_for_native(self):
+        """H9 safety: ensure non-packed BC_Attention slots hold no stale packed_meta before native/burst entry."""
+        for mod in getattr(self.model, "modules", ()):
+            attn = getattr(mod, "attn", mod)
+            bcd = getattr(attn, "bc_attn", None)
+            if isinstance(bcd, dict):
+                for key, bca in bcd.items():
+                    if bca and not isinstance(key, tuple) and getattr(bca, "packed_meta", None) is not None:
+                        bca.packed_meta = None
+
+    def _iteration_results(self, results):
         # Visualization
         if self.visualizer:
             self.update_visualizer()
@@ -939,6 +1044,15 @@ class Generator:
         RAM, in the tensor-parallel ranks too), the CPU page cache tier (cpu_cache_size of pinned memory),
         the pinned staging and draft buffers, and the filter thread pool.
         """
+        if getattr(self, "_pingpong", None) is not None:
+            self._pingpong.close()
+            self._pingpong = None
+        if getattr(self, "_native_tree_engine", None) is not None:
+            try:
+                from .native_tree import close as _native_close
+            except ImportError:
+                from native_tree import close as _native_close
+            _native_close(self)
         if self.pipeline is not None:
             self.pipeline.close()
             self.model.pipeline = None
@@ -989,6 +1103,8 @@ class Generator:
         One pass writes at most what the disk tier's root budget holds: the most recently used pages that
         fit, since any more would only evict pages written by the same pass.
         """
+        if getattr(self, "_pingpong", None) is not None and self._pingpong.has_inflight:
+            self._pingpong.drain_clean()
         disk = self.disk_page_cache
         tier = self.cpu_page_cache
         queued = {"pages": 0, "states": 0, "more": False}
@@ -1104,6 +1220,9 @@ class Generator:
         budget = self.cpu_page_cache.max_slots // 4 - len(disk.pending_pages)
         if budget <= 0:
             return
+        # Defer periodic disk write-behind while alternating ping-pong lanes are in flight
+        if getattr(self, "_pingpong", None) is not None and self._pingpong.has_inflight:
+            return
         # A sequence's position runs ahead of the devices while prefill chunks are in flight
         if self.pipeline is not None:
             self.pipeline.flush()
@@ -1162,6 +1281,14 @@ class Generator:
                 host_pool.release()
                 if self.model.loaded_tp:
                     self.model.tp_dispatch_all(mp_host_pool_release, ())
+        if getattr(self, "_native_tree_engine", None) is not None:
+            # A cached native Tree-16 engine borrows two scratch pages for its shadow lookahead; defrag() can only
+            # move pages nobody references. They are borrowed again on the next native run
+            try:
+                from .native_tree import park as _native_park
+            except ImportError:
+                from native_tree import park as _native_park
+            _native_park(self)
         self.pagetable.defrag()
         # Dynamic expert placement: apply any pending swap sweep now, between generations —
         # a placement change perturbs the logits slightly (same expert, different device
@@ -1471,20 +1598,53 @@ class Generator:
     def iterate_draftmodel_dflash_gen(self, results: list, window: int):
 
         self._draft_conf_round = None
+        self._dflash2_tree_round = None
 
         # Get shape of active batch
+        sam_max_draft = min(63, max(0, int(os.environ.get("EXL3_SAM_MAX_DRAFT", "0"))))
+        tree_env_pre = os.environ.get("EXL3_DFLASH2_TREE", "0")
+        extra_lookahead = max(window + 1, self.draft_model.config.block_size + 1, sam_max_draft + 1, 33 if tree_env_pre == "32" else 0)
         batch_size = 0
         max_seq_len = 0
+        ready_jobs = []
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             max_seq_len = max(
                 max_seq_len,
-                job.get_max_seq_len() + window + 1,
-                job.get_max_seq_len() + self.draft_model.config.block_size + 1
+                job.get_max_seq_len() + extra_lookahead,
             )
             batch_size += 1
+            ready_jobs.append(job)
         if batch_size == 0:
             return None
+
+        # Lossless SAM-32/64 Direct Bypass (EXL3_SAM_MAX_DRAFT=31 or 63):
+        # On single-agent editing/refactoring/code-copy where BC_SAM matches >= min_match tokens
+        # with continuation > 15 tokens, skip DFlash-2 forward completely (-3.5 ms) and verify
+        # up to 63 suffix tokens in ONE Multi-M weight-reusing GEMM pass (0 extra weight reads!).
+        if (
+            sam_max_draft > window
+            and batch_size == 1
+            and not self.prev_ids
+            and self.draft_calibrator is None
+            and len(ready_jobs) == 1
+            and len(ready_jobs[0].sequences) == 1
+            and len(ready_jobs[0].sequences[0].sequence_ids) - ready_jobs[0].sequences[0].kv_position == 1
+        ):
+            j0 = ready_jobs[0]
+            sam_min = max(4, int(os.environ.get("EXL3_SAM_MIN_MATCH", "8")))
+            if j0.sam is None:
+                j0.sam = ext.BC_SAM()
+            sam_toks, sam_mlen = j0.get_hybrid_draft(sam_max_draft)
+            sam_len = int(sam_toks.shape[-1]) if sam_toks is not None else 0
+            if sam_mlen >= sam_min and sam_len > window:
+                sam_len = min(sam_len, sam_max_draft)
+                if self.draft_recurrent and j0.recurrent_state is not None and j0.recurrent_state.draft is not None:
+                    j0.recurrent_state.draft.last_history = 0
+                if self.draft_ids_pinned.shape[1] < sam_len:
+                    self.draft_ids_pinned = torch.empty((self.draft_ids_pinned.shape[0], max(sam_len, 63)), dtype = torch.long, pin_memory = True)
+                self.draft_ids_pinned[0, :sam_len].copy_(sam_toks[0, :sam_len])
+                return self.draft_ids_pinned[:1, :sam_len]
 
         # The diffusion drafter always runs at its fixed block size; the row ceiling and the dynamic
         # window only truncate the verified part of the drafted block
@@ -1532,11 +1692,142 @@ class Generator:
         if self.draft_calibrator is not None:
             params["export_draft_conf"] = True
         params["sparse_head"] = self._sparse_flag
+
+        # Lossless DFlash-2 speculative tree: Packed Multi-Job Trees (EXL3_PACKED_TREE_ROWS),
+        # Unified V3 OPT-Tree (EXL3_OPT_TREE=1) + Frontier-1 ZE Margin (EXL3_ZE_MARGIN=1)
+        # + Frontier-7 Token Bank, and legacy v1 Hybrid Prompt-Copy Grafting (EXL3_DFLASH2_TREE=16).
+        opt_tree_env = (
+            os.environ.get("EXL3_OPT_TREE", "0") not in ("0", "", "false", "False")
+            or os.environ.get("EXL3_DFLASH2_OPT_TREE", "0") not in ("0", "", "false", "False")
+        )
+        tree_env = os.environ.get("EXL3_DFLASH2_TREE", "0")
+        if tree_env == "32":
+            req_tree_n = 32
+        elif opt_tree_env or tree_env not in ("0", "", "false", "False"):
+            req_tree_n = 16
+        else:
+            req_tree_n = 0
+        from .packed_tree import choose
+        plan = choose(self, ready_jobs, window)
+        if plan is not None:
+            params["dflash2_tree_size"] = plan.width
+            params["dflash2_packed"] = True
+            params["dflash2_tree_spine"] = os.getenv("EXL3_DFLASH2_TREE_SPINE", "0") != "0"
+            if temp := os.getenv("EXL3_DFLASH2_TREE_TEMP"):
+                params["dflash2_tree_temp"] = float(temp)
+            window = plan.width - 1
+        elif (
+            req_tree_n in (16, 32)
+            and batch_size == 1
+            and window == 15
+            and self.draft_model.config.block_size == 16
+            and not self.model.loaded_tp
+            and self.draft_calibrator is None
+            and not self.prev_ids
+            and hasattr(self.draft_model, "selector")
+            and len(ready_jobs) == 1
+            and len(ready_jobs[0].sequences) == 1
+            and len(ready_jobs[0].sequences[0].sequence_ids) - ready_jobs[0].sequences[0].kv_position == 1
+            and (
+                not self.target_recurrent
+                or (ready_jobs[0].recurrent_state is not None
+                    and type(ready_jobs[0].recurrent_state.target).__name__ == "SWAState")
+            )
+        ):
+            from ..modules.attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable
+            if _bc_attn_enable:
+                params["dflash2_tree_size"] = req_tree_n
+                env_temp = os.environ.get("EXL3_DFLASH2_TREE_TEMP")
+                if env_temp is not None:
+                    params["dflash2_tree_temp"] = float(env_temp)
+                params["dflash2_tree_spine"] = os.environ.get("EXL3_DFLASH2_TREE_SPINE", "0") != "0"
+                j0 = ready_jobs[0]
+                from .opt_policy import TreePolicy, extract_sampler_temp
+                params["dflash2_sampler_temp"] = extract_sampler_temp(j0)
+                if (
+                    req_tree_n == 16
+                    and opt_tree_env
+                    and not params["dflash2_tree_spine"]
+                    and self.draft_model.selector.top_k == 16
+                    and hasattr(ext, "dflash2_opt_tree_v3")
+                ):
+                    if j0.opt_tree_policy is None:
+                        j0.opt_tree_policy = TreePolicy()
+                    sel_dev = getattr(self.draft_model.selector, "device", None)
+                    if sel_dev is None or torch.device(sel_dev).type != "cuda":
+                        sel_dev = self.draft_model.selector.hidden_proj.device
+                    j0.opt_tree_policy.prepare(
+                        j0, ext, torch, sel_dev,
+                        vocab = int(self.draft_model.selector.vocab_size),
+                    )
+                    j0.opt_tree_policy.prepare_ze(
+                        j0, torch, sel_dev,
+                        depth_seeded = True,
+                        force_spine = params["dflash2_tree_spine"],
+                    )
+                    params["dflash2_opt"] = j0.opt_tree_policy
+                elif os.environ.get("EXL3_DFLASH2_HYBRID_TREE", "1") not in ("0", "", "false", "False"):
+                    # Legacy v1 Hybrid Prompt-Copy Tree Grafting
+                    if j0.sam is None:
+                        j0.sam = ext.BC_SAM()
+                    hint_toks, hint_mlen = j0.get_hybrid_draft(req_tree_n - 1)
+                    if hint_mlen >= 3 and hint_toks.numel() > 0:
+                        params["dflash2_hint_tokens"] = hint_toks[0]
+                        params["dflash2_hint_match_len"] = int(hint_mlen)
+
         out_state = self.draft_model.forward(
             input_ids = batch_ids,
             params = params,
         )
-        new_ids = self.draft_model.sample_from_state(out_state, params)
+        if plan is None and params.get("dflash2_tree_size") == 32 and batch_size == 1:
+            # Lossless Tree-32 + Adaptive 2-Hop Chained DFlash-2
+            j0 = ready_jobs[0]
+            base_pos = int(j0.sequences[0].kv_position)
+            s1, u1, c1, spine1, conf1 = self.draft_model.extract_hop_candidates(out_state, params)
+            two_hop_on = os.environ.get("EXL3_DFLASH2_2HOP", "1") not in ("0", "", "false", "False")
+            two_hop_conf = float(os.environ.get("EXL3_DFLASH2_2HOP_CONF", "0.72"))
+            hop_states, hop_unaries, hop_cands = [s1], [u1], [c1]
+            if two_hop_on and conf1 >= two_hop_conf and (base_pos + 32) <= max_pages_batch * PAGE_SIZE:
+                ds0 = j0.recurrent_state.draft if (self.draft_recurrent and j0.recurrent_state is not None) else None
+                if ds0 is not None and ds0.position == base_pos + 16:
+                    ds0.rewind(1)
+                hop2_seqlens = cache_seqlens.clone()
+                hop2_seqlens[0] = base_pos + 15
+                hop2_anchor = spine1[:, -1:].to(batch_ids.device).contiguous()
+                hop2_params = {
+                    "attn_mode": "flash_attn",
+                    "block_table": block_index,
+                    "cache": self.draft_cache,
+                    "cache_seqlens": hop2_seqlens,
+                    "sparse_head": self._sparse_flag,
+                }
+                if ds0 is not None:
+                    hop2_params["recurrent_states"] = [ds0]
+                out_state2 = self.draft_model.forward(input_ids = hop2_anchor, params = hop2_params)
+                s2, u2, c2, _, _ = self.draft_model.extract_hop_candidates(out_state2, hop2_params)
+                hop_states.append(s2)
+                hop_unaries.append(u2)
+                hop_cands.append(c2)
+                if ds0 is not None and ds0.position > base_pos:
+                    ds0.rewind(min(ds0.position - base_pos, ds0.rollback_capacity()))
+            new_ids = self.draft_model.build_tree_from_hops(
+                hop_states, hop_unaries, hop_cands, batch_ids[:, -1], params, tree_size = 32
+            )
+            window = 31
+        else:
+            new_ids = self.draft_model.sample_from_state(out_state, params)
+        if plan is not None and "dflash2_tree_meta" not in params:
+            raise RuntimeError("packed draft did not produce a tree")
+        if "dflash2_tree_meta" in params:
+            tree_n = int(params["dflash2_tree_n"])
+            self._dflash2_tree_round = {
+                "n": tree_n,
+                "parent": params["dflash2_tree_parent"],
+                "depth": params["dflash2_tree_depth"],
+                "meta": params["dflash2_tree_meta"],
+                "policy": params.get("dflash2_opt"),
+                "plan": plan,
+            }
 
         # Draft models with a confidence head cap the usable draft length per round;
         # 0 means no draft position cleared the threshold, so skip drafting entirely
@@ -1567,8 +1858,10 @@ class Generator:
                 return None
             window = w_used
 
+        if self.draft_ids_pinned.shape[1] < window:
+            self.draft_ids_pinned = torch.empty((self.draft_ids_pinned.shape[0], max(window, 63)), dtype = torch.long, pin_memory = True)
         self.draft_ids_pinned[:batch_size, :window].copy_(new_ids[:batch_size, :window])
-        return self.draft_ids_pinned[:, :window]
+        return self.draft_ids_pinned[:batch_size, :window]
 
 
     def iterate_draftmodel_solospec_gen(self, results: list, window: int):
@@ -1925,7 +2218,102 @@ class Generator:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
+    def _compact_tree_kv(
+        self,
+        batch_states,
+        block_index: torch.Tensor,
+        kv_pos_before: int,
+        accepted_nodes: list[int],
+        target_device = None,
+    ):
+        """Compact accepted non-contiguous tree KV rows into contiguous positions [0..len-1].
+        Since accepted_nodes is in topological order (accepted_nodes[k] >= k), executing moves
+        in ascending destination order inside compact_kv_rows is 100% race-free in place."""
+        if accepted_nodes[-1] == len(accepted_nodes) - 1:
+            return
+        from .packed_tree import physical_moves
+        paged, local = physical_moves(
+            accepted_nodes, kv_pos_before, lambda i: int(block_index[0, i].item()),
+            batch_states[0].window_beg if batch_states else None, PAGE_SIZE,
+        )
+
+        # 1. Global paged KV cache layers (per-device batched launch -> multi-GPU safe!)
+        if self._tree_compact_global_cache is None:
+            by_dev: dict[torch.device, tuple[list[int], list[int]]] = {}
+            for layer in self.cache.layers.values():
+                if not hasattr(layer, "get_tensors"):
+                    continue
+                for t in layer.get_tensors():
+                    if t is None or not t.is_cuda or t.dim() < 2 or t.shape[1] != PAGE_SIZE:
+                        continue
+                    assert t.is_contiguous(), "Tree KV compaction requires contiguous cache tensors"
+                    ptrs, rbs = by_dev.setdefault(t.device, ([], []))
+                    ptrs.append(t.data_ptr())
+                    rbs.append(t.stride(1) * t.element_size())
+            self._tree_compact_global_cache = {
+                dev: (
+                    torch.tensor(ptrs, dtype = torch.int64, device = dev),
+                    torch.tensor(rbs, dtype = torch.int32, device = dev),
+                )
+                for dev, (ptrs, rbs) in by_dev.items()
+            }
+
+        if self._tree_compact_global_cache:
+            phys_src, phys_dst = zip(*paged)
+            for dev, (ptrs_t, rbs_t) in self._tree_compact_global_cache.items():
+                if target_device is not None and dev != target_device:
+                    continue
+                ctrl = getattr(self, "_tree_ctrl", None)
+                if target_device is None and flag_fused_norms() and ctrl is not None:
+                    ctrl.compact_kv_zero_alloc(ext, dev, ptrs_t, rbs_t, list(phys_src), list(phys_dst))
+                else:
+                    src_t = torch.tensor(phys_src, dtype = torch.int64, device = dev)
+                    dst_t = torch.tensor(phys_dst, dtype = torch.int64, device = dev)
+                    ext.compact_kv_rows(ptrs_t, rbs_t, src_t, dst_t)
+
+        # 2. Sliding-window (SWA) ring cache layers (per-device batched launch -> multi-GPU safe!)
+        if batch_states is not None:
+            rs = batch_states[0]
+            key = (id(rs.cache), rs.slot)
+            swa_by_dev = self._tree_compact_swa_cache.get(key)
+            if swa_by_dev is None:
+                by_dev_swa: dict[torch.device, tuple[list[int], list[int]]] = {}
+                for rsl in rs.cache.get_all_recurrent_layers().values():
+                    # H11 safety: compact every state plane (payload + any scale planes) in the same order.
+                    for st_t in rsl.get_state_tensors():
+                        t = st_t[rs.slot]
+                        if t is None or not t.is_cuda:
+                            continue
+                        assert t.is_contiguous(), "Tree SWA compaction requires contiguous ring tensors"
+                        ptrs, rbs = by_dev_swa.setdefault(t.device, ([], []))
+                        ptrs.append(t.data_ptr())
+                        rbs.append(t.stride(0) * t.element_size())
+                swa_by_dev = {
+                    dev: (
+                        torch.tensor(ptrs, dtype = torch.int64, device = dev),
+                        torch.tensor(rbs, dtype = torch.int32, device = dev),
+                    )
+                    for dev, (ptrs, rbs) in by_dev_swa.items()
+                }
+                self._tree_compact_swa_cache[key] = swa_by_dev
+
+            if swa_by_dev:
+                ring_src, ring_dst = zip(*local)
+                for dev, (ptrs_t, rbs_t) in swa_by_dev.items():
+                    if target_device is not None and dev != target_device:
+                        continue
+                    ctrl = getattr(self, "_tree_ctrl", None)
+                    if target_device is None and flag_fused_norms() and ctrl is not None:
+                        ctrl.compact_kv_zero_alloc(ext, dev, ptrs_t, rbs_t, list(ring_src), list(ring_dst))
+                    else:
+                        src_t = torch.tensor(ring_src, dtype = torch.int64, device = dev)
+                        dst_t = torch.tensor(ring_dst, dtype = torch.int64, device = dev)
+                        ext.compact_kv_rows(ptrs_t, rbs_t, src_t, dst_t)
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
+        tree_round = self._dflash2_tree_round
+        self._dflash2_tree_round = None
         mtp_stepped = getattr(self, "_mtp_stepped", False)
         self._mtp_stepped = False
 
@@ -2050,13 +2438,130 @@ class Generator:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
-        batch_logits = self.model.forward(
-            input_ids = batch_ids,
-            params = params,
+            # Arm zero-stall async pinned tap transfer from GPU 0 -> draft device (GPU 1)
+            if (
+                self.dflash_draft
+                and os.environ.get("EXL3_ASYNC_BRIDGE", "1") != "0"
+                and hasattr(self.draft_model, "input_layer")
+                and self.draft_model.input_layer.device is not None
+                and torch.device(self.draft_model.input_layer.device).type == "cuda"
+            ):
+                params["async_tap_target_device"] = torch.device(self.draft_model.input_layer.device)
+
+        tree_n = int(tree_round["n"]) if tree_round is not None else 0
+        if self._tree_devices is None and not self.model.loaded_tp:
+            devs = set()
+            for m in self.model.get_cache_layers():
+                if m.device is not None and torch.device(m.device).type == "cuda":
+                    devs.add(torch.device(m.device))
+            for m in self.model.get_recurrent_layers():
+                if m.device is not None and torch.device(m.device).type == "cuda":
+                    devs.add(torch.device(m.device))
+            self._tree_devices = sorted(devs, key = lambda d: d.index)
+
+        tree_active = (
+            tree_round is not None
+            and tree_n in (16, 32)
+            and draft_tokens is not None
+            and batch_size == 1
+            and len(batch_jobs) == 1
+            and len(batch_jobs[0].sequences) == 1
+            and batch_ids.shape == (1, tree_n)
+            and bool(self._tree_devices)
         )
+        tree_parents_staged = None
+        tree_depths_staged = None
+        packed = None
+        if tree_round is not None and tree_round.get("plan") is not None:
+            from .packed_tree import Round
+            plan = tree_round["plan"]
+            if batch_ids.shape != (len(plan.sizes), plan.width):
+                raise RuntimeError("packed draft and target batches differ")
+            parents = tree_round["parent"].view(batch_size, plan.width).tolist()
+            packed = Round(plan, parents, batch_ids.tolist(), seq_kvp)
+            packed.prepare(self, params, self._tree_devices)
+            batch_logits = self.model.forward(input_ids = batch_ids, params = params)
+        elif tree_active:
+            if flag_verify_head() != 0 and not _NO_BATCH_READBACK:
+                v_spec = classify_verify_sampler(batch_jobs[0], self)
+                _opt_pol = tree_round.get("policy")
+                # Keep ZE Margin stochastic rounds on depth-seeded SS_Fused so Philox draws match exactly.
+                if v_spec is not None and not (
+                    _opt_pol is not None and getattr(_opt_pol, "ze_active", False) and v_spec["kind"] != "greedy"
+                ):
+                    if v_spec["kind"] == "stochastic":
+                        _peek_state = batch_jobs[0].rng.getstate()
+                        v_spec["rng_seed"] = batch_jobs[0].rng.randint(0, (1 << 63) - 1)
+                        batch_jobs[0].rng.setstate(_peek_state)
+                    params["_glimmer_verify"] = v_spec
+            from ..modules.attention_fn.triton_paged import get_tree_meta, reset_tree_meta
+            kv_pos_before = seq_kvp[0]
+            base_pos = int(positions[0].item()) if positions is not None else kv_pos_before
+            tree_devs = self._tree_devices
+            t_meta_src = tree_round["meta"]
+            t_depth_src = tree_round["depth"]
+            dev_cache = params.get("dev_cache")
+            if dev_cache is None:
+                dev_cache = {}
+                params["dev_cache"] = dev_cache
+            if flag_fused_norms():
+                ctrl = getattr(self, "_tree_ctrl", None)
+                if ctrl is None or ctrl.tree_n != tree_n:
+                    ctrl = self._tree_ctrl = GlimmerPinnedTreeController(tree_n, list(tree_devs))
+                tree_parents_staged, pos_ids_host, dev_pos_map = ctrl.stage_tree_meta_multi_gpu(
+                    t_meta_src, tree_round["parent"], t_depth_src, base_pos, get_tree_meta
+                )
+                tree_depths_staged = ctrl.host_pack[3 * tree_n : 4 * tree_n].tolist()
+                params["positions"] = None
+                params["position_ids"] = pos_ids_host
+                for td in tree_devs:
+                    dev_cache[(id(pos_ids_host), td)] = (pos_ids_host, dev_pos_map[td])
+            else:
+                # Multi-GPU WDDM-safe transfer: pull tiny 128B meta + 64B depth to host once when
+                # spanning multiple GPUs, then pre-populate BOTH tree_meta AND position_ids dev_cache
+                # for every GPU so GPU 0 -> GPU 1 never triggers an extra cross-GPU copy!
+                multi_gpu = len(tree_devs) > 1 or any(td != t_meta_src.device for td in tree_devs)
+                t_meta_cpu = t_meta_src.cpu() if multi_gpu else None
+                t_depth_cpu = t_depth_src.cpu() if multi_gpu else None
+                if t_depth_cpu is not None:
+                    tree_depths_staged = t_depth_cpu.tolist()
+                pos_ids_host = (t_depth_cpu + base_pos).view(1, tree_n) if t_depth_cpu is not None else None
+                for td in tree_devs:
+                    if td == t_meta_src.device:
+                        get_tree_meta(td, tree_n).copy_(t_meta_src, non_blocking = True)
+                    else:
+                        get_tree_meta(td, tree_n).copy_(t_meta_cpu.to(td, non_blocking = True), non_blocking = True)
+                params["positions"] = None
+                if pos_ids_host is not None:
+                    params["position_ids"] = pos_ids_host
+                    for td in tree_devs:
+                        if td == t_depth_src.device:
+                            dv = (t_depth_src + base_pos).view(1, tree_n)
+                        else:
+                            dv = pos_ids_host.to(td, non_blocking = True)
+                        dev_cache[(id(pos_ids_host), td)] = (pos_ids_host, dv)
+                else:
+                    params["position_ids"] = (t_depth_src + base_pos).view(1, tree_n)
+            try:
+                batch_logits = self.model.forward(
+                    input_ids = batch_ids,
+                    params = params,
+                )
+            finally:
+                for td in tree_devs:
+                    reset_tree_meta(td, tree_n)
+        else:
+            # C7 / H3: Fail closed only when a non-packed tree round would fall through to a causal mask.
+            if tree_round is not None:
+                raise RuntimeError("Refusing to verify non-linear tree IDs with a causal mask")
+            batch_logits = self.model.forward(
+                input_ids = batch_ids,
+                params = params,
+            )
 
         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
         # references to recurrent state objects past this iteration.
+        compact_ids = tree_active and bool(params.get("_glimmer_verify_ids", False))
         p_export_states = params.get("export_states")
         p_cache_seqlens = params.get("cache_seqlens")
         params = None
@@ -2169,6 +2674,14 @@ class Generator:
                     completed_jobs.append(job)
                 accepted_lengths.append(1)
 
+        elif packed is not None:
+            # Batch-stage GPU sampling (depth-seeded C8/SY2) before one verify sync.
+            paths, completed_jobs, requeuing_jobs = packed.finish(
+                self, batch_jobs, batch_logits, batch_states, block_index, seq_kvp, results, PAGE_SIZE
+            )
+            accepted_lengths = [len(p) for p in paths]
+            p_export_states = packed.gather_taps(p_export_states, paths)
+
         # With a draft, positions within a job are consumed strictly serially: acceptance of
         # position n gates position n+1, and constrained-decoding masks and sampling past IDs
         # must advance between positions.
@@ -2203,8 +2716,22 @@ class Generator:
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
                 staged = []
+                if compact_ids:
+                    pinned_w[r, :W].copy_(job_logits[0, :, 0], non_blocking = True)
+                    for i in range(W):
+                        job.rng.randint(0, (1 << 32) - 1)
+                        staged.append(((pinned_w[r:r + 1, i:i + 1], None, None, None), False))
+                    staged_jobs[id(job)] = (staged, rng_state)
+                    continue
+                if tree_active:
+                    # CRITICAL LOSSLESS FIX (C8 / SY2): index RNG seeds by tree depth, never physical row,
+                    # so rewinding by `positions_used` never reuses a draw on the next round.
+                    from .opt_policy import row_seeds
+                    _depths_l = tree_depths_staged if tree_depths_staged is not None else tree_round["depth"].tolist()
+                    seeds = row_seeds(job.rng, _depths_l)
                 for i in range(W):
-                    sampled = job.receive_logits(job_logits[:, i:i + 1, :])
+                    row_logits = job_logits[:, i:i + 1, :]
+                    sampled = job.receive_logits(row_logits, seeds[i]) if tree_active else job.receive_logits(row_logits)
                     is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
                     if is_cuda:
                         pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
@@ -2232,97 +2759,214 @@ class Generator:
                 st = staged_jobs.get(id(job))
                 if st is not None:
                     staged, rng_state = st
-                for i in range(W):
-                    positions_used = i + 1
-                    token_logits = job_logits[:, i:i + 1, :]
-                    if staged is not None:
-                        (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
-                    else:
-                        next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
+                if tree_active:
+                    parents_l = tree_parents_staged if tree_parents_staged is not None else tree_round["parent"].tolist()
+                    tree_ids_l = batch_ids[0].tolist()
+                    children = [[] for _ in range(tree_n)]
+                    for n_idx in range(1, tree_n):
+                        p_idx = parents_l[n_idx]
+                        if 0 <= p_idx < tree_n:
+                            children[p_idx].append((tree_ids_l[n_idx], n_idx))
+                    seq0 = job.sequences[0]
+                    cur_node = 0
+                    accepted_nodes = [0]
+                    policy = tree_round.get("policy")
+                    visited = [] if policy is not None else None
+                    positions_used = 0
+                    compacted_kv = False
+                    for step in range(W):
+                        positions_used = step + 1
+                        forced = job.forced_ids is not None or job.new_tokens < 0
+                        token_logits = None if compact_ids else job_logits[:, cur_node:cur_node + 1, :]
+                        if staged is not None:
+                            (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[cur_node]
+                        else:
+                            next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
+                                token_logits,
+                            )
+                        page_boundary = (seq0.kv_position + 1) % PAGE_SIZE == 0
+                        if page_boundary and accepted_nodes[-1] != len(accepted_nodes) - 1:
+                            self._compact_tree_kv(batch_states, block_index, kv_pos_before, accepted_nodes)
+                            compacted_kv = True
+                        eos, sampled_token, rq = job.receive_sample(
                             token_logits,
+                            next_token,
+                            next_k_tokens,
+                            next_k_probs,
+                            next_prob,
+                            results,
                         )
-                    eos, sampled_token, rq = job.receive_sample(
-                        token_logits,
-                        next_token,
-                        next_k_tokens,
-                        next_k_probs,
-                        next_prob,
-                        results,
-                    )
-
-                    # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
-                    # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
-                    # be rejected here so the recurrent state and page positions match the accepted sequence
-                    # before the requeue stash.
-                    if len(job.sequences) == 1 and rq:
-                        if draft_tokens is not None:
-                            rejected = reject_remainder(job, j, i, batch_states)
-                        requeuing_jobs.append(job)
-                        break
-
-                    # EOS. Stop sampling this job immediately once a stop condition, filter condition or max
-                    # token limit produces an EOS event. Draft positions from the EOS position onward were fed
-                    # to verification but never resolved; count them as rejected so accepted + rejected equals
-                    # the number of drafted positions (no cache/state rollback needed, the pages are released).
-                    # The EOS stream event was already built inside receive_sample, so patch its counter too
-                    if eos:
-                        num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
-                        if num_unresolved:
-                            job.rejected_draft_tokens += num_unresolved
-                            for r_ in reversed(results):
-                                if r_.get("eos") and r_["job"] is job:
-                                    if "rejected_draft_tokens" in r_:
-                                        r_["rejected_draft_tokens"] = job.rejected_draft_tokens
-                                    break
-                        completed_jobs.append(job)
-                        break
-
-                    # A banned-string match inside receive_sample just rewound the job, resetting cache pages and
-                    # rolling back or replacing any recurrent state. The remaining logit positions extend a
-                    # sequence that no longer exists, so abandon them; everything is already consistent, and the
-                    # usual rejection rollback and state normalization must not run on top of the rewind.
-                    if job.checkpoint_rewound:
-                        job.checkpoint_rewound = False
-                        rewound_jobs.add(id(job))
-                        if draft_tokens is not None:
-                            job.rejected_draft_tokens += batch_logits.shape[1] - 1 - i
+                        if len(job.sequences) == 1 and rq:
+                            rejected = reject_remainder(job, j, step, batch_states)
+                            requeuing_jobs.append(job)
+                            break
+                        if eos:
+                            num_unresolved = W - 1 - step
+                            if num_unresolved:
+                                job.rejected_draft_tokens += num_unresolved
+                                for r_ in reversed(results):
+                                    if r_.get("eos") and r_["job"] is job:
+                                        if "rejected_draft_tokens" in r_:
+                                            r_["rejected_draft_tokens"] = job.rejected_draft_tokens
+                                        break
+                            completed_jobs.append(job)
+                            break
+                        if job.checkpoint_rewound:
+                            job.checkpoint_rewound = False
+                            rewound_jobs.add(id(job))
+                            job.rejected_draft_tokens += W - 1 - step
                             rejected = -1
-                        break
-
-                    # Continue sampling from logit batch as long as result matches draft, unless hitting
-                    # checkpoint mark. For speculative decoding, consume additional logits only while the
-                    # sampled target token matches the draft token. A recurrent checkpoint boundary also stops
-                    # draft acceptance so state can be stashed at an exact page boundary.
-                    if draft_tokens is not None and i < batch_logits.shape[1] - 1:
-                        cp_boundary = batch_states is not None and job.is_stash_boundary()
-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
-                            rejected = reject_remainder(job, j, i, batch_states)
                             break
 
-                        # Accept draft token
+                        cp_boundary = page_boundary or (batch_states is not None and job.is_stash_boundary())
+                        matched_child = -1
+                        if not cp_boundary and step < W - 1:
+                            s_tid = sampled_token.item()
+                            if policy is not None and not forced and children[cur_node]:
+                                visited.append((step + 1, cur_node, s_tid))
+                            for child_tid, child_node in children[cur_node]:
+                                if child_tid == s_tid:
+                                    matched_child = child_node
+                                    break
+                        if matched_child < 0:
+                            rejected = reject_remainder(job, j, step, batch_states)
+                            break
                         else:
                             job.accepted_draft_tokens += 1
                             accepted_length += 1
+                            accepted_nodes.append(matched_child)
+                            # Keep page.sequence exact before next receive_sample can hash a completed page
+                            log_pos = kv_pos_before + step + 1
+                            seq0.allocated_pages[log_pos // PAGE_SIZE].sequence[0, log_pos % PAGE_SIZE] = s_tid
+                            cur_node = matched_child
 
-                            # Advance filters
                             for f in job.filters:
                                 if not f.is_active: continue
-                                # Both lists take one entry per active filter (prepare_logit_mask indexes them
-                                # in step)
                                 if f.use_background_worker():
                                     job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
                                     job.logit_masks.append(None)
                                 else:
                                     job.logit_masks.append(f.get_next_logit_mask())
                                     job.filter_futures.append(None)
-
-                            # Update masks and past IDs
                             job.prepare_logit_mask()
                             job.prepare_sampling_past_ids()
 
+                    if policy is not None:
+                        policy.finish(
+                            tree_ids_l, children, visited, accepted_nodes,
+                            None if compact_ids else job_logits, id(job) in rewound_jobs,
+                        )
+
+                    # Compact KV cache rows and target export states if accepted path branched off linear order
+                    if id(job) not in rewound_jobs and accepted_nodes != list(range(accepted_length)):
+                        if not compacted_kv:
+                            self._compact_tree_kv(batch_states, block_index, kv_pos_before, accepted_nodes)
+                        if p_export_states is not None:
+                            # Multi-GPU safe: wait for any async tap transfers and index_select per state's device!
+                            if hasattr(ext, "async_bridge_wait_all"):
+                                for dev_idx in {s.device.index for s in p_export_states if s.is_cuda}:
+                                    ext.async_bridge_wait_all(7, dev_idx)
+                            idx_by_dev: dict[torch.device, torch.Tensor] = {}
+                            new_exports = []
+                            for s in p_export_states:
+                                idx_t = idx_by_dev.get(s.device)
+                                if idx_t is None:
+                                    idx_t = torch.tensor(accepted_nodes, dtype = torch.long, device = s.device)
+                                    idx_by_dev[s.device] = idx_t
+                                new_exports.append(s.index_select(1, idx_t))
+                            p_export_states = new_exports
+                else:
+                    for i in range(W):
+                        positions_used = i + 1
+                        token_logits = job_logits[:, i:i + 1, :]
+                        if staged is not None:
+                            (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
+                        else:
+                            next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
+                                token_logits,
+                            )
+                        eos, sampled_token, rq = job.receive_sample(
+                            token_logits,
+                            next_token,
+                            next_k_tokens,
+                            next_k_probs,
+                            next_prob,
+                            results,
+                        )
+
+                        # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
+                        # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
+                        # be rejected here so the recurrent state and page positions match the accepted sequence
+                        # before the requeue stash.
+                        if len(job.sequences) == 1 and rq:
+                            if draft_tokens is not None:
+                                rejected = reject_remainder(job, j, i, batch_states)
+                            requeuing_jobs.append(job)
+                            break
+
+                        # EOS. Stop sampling this job immediately once a stop condition, filter condition or max
+                        # token limit produces an EOS event. Draft positions from the EOS position onward were fed
+                        # to verification but never resolved; count them as rejected so accepted + rejected equals
+                        # the number of drafted positions (no cache/state rollback needed, the pages are released).
+                        # The EOS stream event was already built inside receive_sample, so patch its counter too
+                        if eos:
+                            num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
+                            if num_unresolved:
+                                job.rejected_draft_tokens += num_unresolved
+                                for r_ in reversed(results):
+                                    if r_.get("eos") and r_["job"] is job:
+                                        if "rejected_draft_tokens" in r_:
+                                            r_["rejected_draft_tokens"] = job.rejected_draft_tokens
+                                        break
+                            completed_jobs.append(job)
+                            break
+
+                        # A banned-string match inside receive_sample just rewound the job, resetting cache pages and
+                        # rolling back or replacing any recurrent state. The remaining logit positions extend a
+                        # sequence that no longer exists, so abandon them; everything is already consistent, and the
+                        # usual rejection rollback and state normalization must not run on top of the rewind.
+                        if job.checkpoint_rewound:
+                            job.checkpoint_rewound = False
+                            rewound_jobs.add(id(job))
+                            if draft_tokens is not None:
+                                job.rejected_draft_tokens += batch_logits.shape[1] - 1 - i
+                                rejected = -1
+                            break
+
+                        # Continue sampling from logit batch as long as result matches draft, unless hitting
+                        # checkpoint mark. For speculative decoding, consume additional logits only while the
+                        # sampled target token matches the draft token. A recurrent checkpoint boundary also stops
+                        # draft acceptance so state can be stashed at an exact page boundary.
+                        if draft_tokens is not None and i < batch_logits.shape[1] - 1:
+                            cp_boundary = batch_states is not None and job.is_stash_boundary()
+                            if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
+                                rejected = reject_remainder(job, j, i, batch_states)
+                                break
+
+                            # Accept draft token
+                            else:
+                                job.accepted_draft_tokens += 1
+                                accepted_length += 1
+
+                                # Advance filters
+                                for f in job.filters:
+                                    if not f.is_active: continue
+                                    # Both lists take one entry per active filter (prepare_logit_mask indexes them
+                                    # in step)
+                                    if f.use_background_worker():
+                                        job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+                                        job.logit_masks.append(None)
+                                    else:
+                                        job.logit_masks.append(f.get_next_logit_mask())
+                                        job.filter_futures.append(None)
+
+                                # Update masks and past IDs
+                                job.prepare_logit_mask()
+                                job.prepare_sampling_past_ids()
+
                 if staged is not None and positions_used < W:
                     # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
-                    # W. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
+                    # ahead. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
                     # continues exactly as it would have on the serial loop
                     job.rng.setstate(rng_state)
                     for _ in range(positions_used):
@@ -2513,6 +3157,9 @@ class Generator:
                     s[a_idx:b_idx, accepted_length - 1:accepted_length].clone() for s in p_export_states[:-1]
                 ]
 
+        self._native_finish_jobs(completed_jobs, requeuing_jobs)
+
+    def _native_finish_jobs(self, completed_jobs, requeuing_jobs):
         # Release pages for completed jobs. Finished and requeued jobs no longer need their active page references.
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
         # recurrent state.

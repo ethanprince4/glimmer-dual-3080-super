@@ -33,6 +33,18 @@ static bool graphs_disabled()
 
 uint64_t Graph::structure_epoch = 0;
 
+static thread_local bool tls_outer_graph_capture = false;
+
+void exl3_set_outer_graph_capture(bool active)
+{
+    tls_outer_graph_capture = active;
+}
+
+bool exl3_is_outer_graph_capture()
+{
+    return tls_outer_graph_capture;
+}
+
 Graph::Graph()
 {
     ready = false;

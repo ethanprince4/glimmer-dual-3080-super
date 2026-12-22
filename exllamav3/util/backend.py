@@ -70,6 +70,7 @@ HC_FOLD_MAX_R = 32 if ROCM else 8
 # most MAX_BSZ of BC_Attention and BC_GatedDeltaNetSplit and MAX_BSZN of mlp.h, which are the same on every
 # backend. ROCm stops at 8, where its own multi-row decode kernels end
 DECODE_MAX_BSZ = 8 if ROCM else 32
+DECODE_MAX_TOKENS = 8 if ROCM else 64
 
 # Split-decode attention (triton_paged.py, bc_attn.py): AMD's Triton backend runs the split kernel at
 # 8 warps / 1 stage without spilling to scratch, where 4 / 2 does. gfx1100 is measured separately: at

@@ -916,9 +916,12 @@ class PageTable:
         # Defragment once job queue is empty and all pages have been touched at least once
         if self.access_serial < self.last_defrag_serial + self.max_pages * 8:
             return
-        self.last_defrag_serial = self.access_serial
 
-        assert not self.referenced_pages
+        # Moving a referenced page would corrupt its owner's block table (a native graph engine borrows scratch
+        # pages and returns them before the queue-drained defrag): leave the pages where they are, retry next drain
+        if self.referenced_pages:
+            return
+        self.last_defrag_serial = self.access_serial
 
         if debug:
             torch.cuda.synchronize()

@@ -18,3 +18,12 @@ exllamav3/exllamav3_ext/**/hip_*
 
 # per-machine test model registry overrides (tests/testlib/models.py)
 tests/models.local.yaml
+
+# compiled native drivers, scratch outputs, backups
+exllamav3/generator/*.so
+exllamav3/generator/*.dll
+*.cubin
+*.o
+*.bak
+replay_logs/
+.venv/

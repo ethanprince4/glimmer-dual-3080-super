@@ -64,6 +64,7 @@ void BC_SAM::reset(int64_t reserve_tokens)
     link_.clear();
     max_len_.clear();
     min_end_.clear();
+    last_end_.clear();
     first_edge_.clear();
 
     edge_token_.clear();
@@ -79,6 +80,7 @@ void BC_SAM::reset(int64_t reserve_tokens)
     link_.reserve(state_cap);
     max_len_.reserve(state_cap);
     min_end_.reserve(state_cap);
+    last_end_.reserve(state_cap);
     first_edge_.reserve(state_cap);
     degree_.reserve(state_cap);
 
@@ -90,6 +92,7 @@ void BC_SAM::reset(int64_t reserve_tokens)
     link_.push_back(-1);
     max_len_.push_back(0);
     min_end_.push_back(0x7fffffff);
+    last_end_.push_back(-1);
     first_edge_.push_back(-1);
     degree_.push_back(0);
 
@@ -118,6 +121,12 @@ std::pair<int64_t, int64_t> BC_SAM::accept(int64_t token)
 
 std::pair<int64_t, int64_t> BC_SAM::accept_tensor(const at::Tensor& tokens)
 {
+    auto res = accept_tensor_recent(tokens);
+    return { res[2], res[3] };  // Preserve exact bit-for-bit legacy earliest semantics
+}
+
+std::array<int64_t, 4> BC_SAM::accept_tensor_recent(const at::Tensor& tokens)
+{
     TORCH_CHECK_DTYPE(tokens, kLong);
     TORCH_CHECK(tokens.is_contiguous(), "tokens must be contiguous");
     if (tokens.dim() == 2)
@@ -132,29 +141,65 @@ std::pair<int64_t, int64_t> BC_SAM::accept_tensor(const at::Tensor& tokens)
 
     size_t offset = length();
     size_t len = (size_t) total - offset;
-    if (len < 1) return { -1, -1 };
+    if (len < 1) return { -1, -1, -1, -1 };
 
     const int64_t* tokens_ptr = (const int64_t*) tokens.data_ptr();
     tokens_ptr += offset;
 
-    for (int i = 0; i < len - 1; ++i)
+    for (size_t i = 0; i < len - 1; ++i)
     {
         advance_match(tokens_ptr[i]);
         extend(tokens_ptr[i]);
     }
     const auto [state, match_len] = advance_match(tokens_ptr[len - 1]);
-    extend(tokens_ptr[len - 1]);
-
-    int64_t start = -1;
-    int64_t end = -1;  // exclusive
+    // Read min_end_ and last_end_ BEFORE extend() so both strictly refer to earlier occurrences!
+    int64_t r_start = -1, r_end = -1;
+    int64_t e_start = -1, e_end = -1;
     if (match_len > 0)
     {
-        const int32_t source_end = min_end_[state];
-        start = (int64_t) source_end - (int64_t) match_len + 1;
-        end = (int64_t) source_end + 1;
+        const int32_t min_e = min_end_[state];
+        e_start = (int64_t) min_e - (int64_t) match_len + 1;
+        e_end = (int64_t) min_e + 1;
+        const int32_t rec_e = (last_end_[state] >= min_e) ? last_end_[state] : min_e;
+        r_start = (int64_t) rec_e - (int64_t) match_len + 1;
+        r_end = (int64_t) rec_e + 1;
     }
+    extend(tokens_ptr[len - 1]);
+    return { r_start, r_end, e_start, e_end };
+}
 
-    return { start, end };
+// Read-only cursor for a distinct, frozen history. Return the longest suffix
+// with an actual successor; prefers the most recent valid occurrence when available.
+std::pair<int64_t, int64_t> BC_SAM::lookup_suffix(const at::Tensor& query, int64_t limit)
+{
+    TORCH_CHECK(query.device().is_cpu() && query.scalar_type() == at::kLong && query.is_contiguous(),
+                "lookup_suffix expects contiguous CPU int64");
+    TORCH_CHECK(limit > 0 && (query.dim() == 1 || (query.dim() == 2 && query.size(0) == 1)),
+                "lookup_suffix: expected a single sequence and a positive limit");
+    const int64_t* q = query.data_ptr<int64_t>();
+    int32_t state = 0, n = 0;
+    for (int64_t i = std::max<int64_t>(0, query.numel() - limit); i < query.numel(); ++i)
+    {
+        if (q[i] < 0 || q[i] > INT32_MAX) { state = n = 0; continue; }
+        int32_t e = find_edge(state, int32_t(q[i]));
+        while (state && e < 0)
+        {
+            state = link_[state];
+            n = std::min(n, max_len_[state]);
+            e = find_edge(state, int32_t(q[i]));
+        }
+        if (e >= 0) { state = edge_to_[e]; ++n; }
+    }
+    while (state && int64_t(min_end_[state]) + 1 >= pos_)
+    {
+        state = link_[state];
+        n = std::min(n, max_len_[state]);
+    }
+    if (!state) return { 0, 0 };
+    const int32_t best_e = (last_end_[state] >= min_end_[state] && int64_t(last_end_[state]) + 1 < pos_)
+        ? last_end_[state]
+        : min_end_[state];
+    return { n, int64_t(best_e) + 1 };
 }
 
 int32_t BC_SAM::new_state(int32_t max_len, int32_t link, int32_t min_end)
@@ -163,6 +208,7 @@ int32_t BC_SAM::new_state(int32_t max_len, int32_t link, int32_t min_end)
     link_.push_back(link);
     max_len_.push_back(max_len);
     min_end_.push_back(min_end);
+    last_end_.push_back(min_end);
     first_edge_.push_back(-1);
     degree_.push_back(0);
     return idx;
@@ -256,6 +302,7 @@ void BC_SAM::extend(int32_t token)
         else
         {
             const int32_t clone = new_state(max_len_[p] + 1, link_[q], min_end_[q]);
+            last_end_[clone] = last_end_[q];
 
             // Copy q's outgoing transitions into clone.
             for (int32_t ee = first_edge_[q]; ee != -1; ee = edge_next_[ee])
@@ -272,6 +319,15 @@ void BC_SAM::extend(int32_t token)
             link_[q] = clone;
             link_[cur] = clone;
         }
+    }
+
+    // O(1) bounded recency propagation along active suffix links (<= 8 hops, < 20 ns/token)
+    int32_t u = link_[cur];
+    for (int hop = 0; hop < 8 && u > 0; ++hop)
+    {
+        if (last_end_[u] >= pos32) break;
+        last_end_[u] = pos32;
+        u = link_[u];
     }
 
     last_ = cur;

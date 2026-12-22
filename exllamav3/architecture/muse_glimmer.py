@@ -289,6 +289,10 @@ class MuseGlimmerTextModel(Model):
             ]
 
         self.last_kv_module_idx = len(self.modules) - 1
+        # Muse-Glimmer-1.5 architecture marker for fused +1 sandwich norms & compact verify head
+        self.glimmer_target = True
+        for block in self.modules[self.first_block_idx:]:
+            block.glimmer_target = True
 
         head_alt_key = None
         if config.tie_word_embeddings and not self.config.stc.has_tensor("lm_head"):
@@ -334,6 +338,9 @@ class MuseGlimmerTextModel(Model):
         if not self.swa_full:
             prepare_for_recurrence(input_ids, params, self)
         input_ids = prepare_for_attn(input_ids, params)
+        # Model.forward advances recurrent state from the original rectangular reservations.
+        if "packed_tree" in params:
+            return params["packed_tree"].inputs(input_ids)
         return input_ids
 
 

@@ -46,6 +46,22 @@ HIP_EXCLUDED_SOURCES = {
     "hgemm_f16acc.cu",      # fp16-accumulator hgemm (hgemm_f16acc): GeForce tensor-core PTX; RDNA uses rocm/wmma_gemm.cu
     "igemm_had.cu",         # CUDA INT8 tensor-core GEMM with fused Hadamard epilogue + cublasLt INT8 path
     "exl3_gemv_fp32.cu",    # CUDA cp.async / dp4a fp32-exact K=7/8 GEMV; RDNA uses rocm/quant/exl3_gemv_multirow_rdna.cu
+    "exl3_gemm_reg_m16.cu", # CUDA sm_86 register-staged warp-shuffle M<=16 GEMM (mul1 K=3,3.5,4,6)
+    "glimmer_reg_m16_overfit.cu",  # CUDA sm_86 Phase-2A/C/E/G overfit GEMM/MLP/head kernels
+    "glimmer_reg_m64_reuse.cu",    # CUDA sm_86 Multi-M (M=17..64) weight-reusing GEMM/MGEMM/MLP
+    "glimmer_fused_norms.cu",      # CUDA sm_86 fused sandwich norms / DynConv / RoPE / selector
+    "glimmer_sparse_head_m16.cu",  # CUDA sm_86 Tensor-Core INT8 Group-128 M<=16 Top-16 Sparse LM Head
+    "glimmer_tree_attn_sm86_tc.cu",# CUDA sm_86 general TC BLOCK_ROWS=64 Flash-Decoding (FP16 & Q4-H32)
+    "astra86_head.cu",             # CUDA sm_86 Track-1 exact compact LM head (LSE + wanted + fused RMSNorm)
+    "astra86_conv.cu",             # CUDA sm_86 Track-1 fused TC DynConv prepare/finish
+    "astra86_tree_attn.cu",        # CUDA sm_86 Track-1 double-buffered TC Tree-16 attention + QKV prep
+    "glimmer_overfit_bindings.cpp",# Pybind11 registration TU for Stage-3 CUDA-only overfit/Astra86 kernels
+    "k4_pipeline.cu",              # CUDA sm_86 cp.async triple-buffered K=4 fused QKVG + linear pipeline
+    "sol_bw_l2_pipe86.cu",         # CUDA sm_86 VN2 Pipe86-SOL FP16-partial + L2::evict_first K=4 pipeline
+    "glimmer_mlp_sparse_m16_sol.cu", # CUDA sm_86 VN2 8-warp SwiGLU H128/H16 sparse MLP
+    "dflash2_sol_kernels.cu",      # CUDA sm_86 VN2 DFlash-2 coalesced DynConv + K=3.5/5/6 SOL kernels
+    "sol_bw_torch_ops.cu",         # CUDA sm_86 VN2 PyTorch/ATen bindings for SOL-BW ops
+    "async_p2p_bridge.cu",  # CUDA dual-GPU portable-pinned async transfer bridge
     "exl3_moe_coop_dp4a.cu",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
     # Replaced on ROCm by an implementation of the same interface under rocm/
     "exl3_gemv.cu",         # -> rocm/quant/exl3_gemv_rdna.cu (exl3_gemv.cuh)

@@ -74,6 +74,7 @@ class Job:
         stop_on_loop: bool | dict | tuple = False,
         cache_salt: str | None = None,
         rq_state: dict | None = None,
+        opt_tree_policy = None,
         **kwargs
     ):
         """
@@ -315,6 +316,8 @@ class Job:
         self.pinned_ids = None  # Lazy alloc
         self.current_device_ids = None
         self.pinned_ids_valid = 0  # Leading tokens of pinned_ids known to match sequence_ids
+        self.device_ids_buf = None  # Persistent device buffer for O(new) tail-only past_ids upload
+        self.device_ids_valid = 0
 
         # Recurrent state
         self.recurrent_state = None
@@ -329,7 +332,8 @@ class Job:
             self.loop_detector = LoopDetector(**stop_on_loop) if isinstance(stop_on_loop, dict) else LoopDetector()
             self.loop_detector.prime(self.sequences[0].input_ids.torch())
 
-        # N-gram automaton
+        # N-gram automaton & V3 OPT-Tree policy (carried over requeues)
+        self.opt_tree_policy = rq_state.get("opt_tree_policy", opt_tree_policy)
         self.sam = rq_state.get("sam", None)
         self.sam_match = None
 
@@ -754,6 +758,7 @@ class Job:
     def receive_logits(
         self,
         logits: torch.Tensor,
+        sampler_seed: int | None = None,
     ):
         # TODO: (cfg)
         # assert logits.shape[0] == len(self.sequences) == (2 if self.gen_settings.cfg_scale is not None else 1)
@@ -782,7 +787,7 @@ class Job:
             next_token = self.sampler.forward(
                 logits,
                 self.current_device_ids,
-                self.rng.randint(0, (1<<32)-1),
+                self.rng.randint(0, (1<<32)-1) if sampler_seed is None else sampler_seed,
                 self.generator.tokenizer,
                 logit_mask = self.device_logit_mask
             )
@@ -1123,6 +1128,7 @@ class Job:
                 seq.kv_position -= offset
                 seq.sequence_ids.truncate(len(seq.sequence_ids) - offset)
                 self.pinned_ids_valid = min(self.pinned_ids_valid, len(seq.sequence_ids))
+                self.device_ids_valid = min(self.device_ids_valid, len(seq.sequence_ids))
                 n_page = seq.kv_position // PAGE_SIZE
                 for pi in range(n_page, len(seq.allocated_pages)):
                     page = seq.allocated_pages[pi]
@@ -1272,6 +1278,7 @@ class Job:
             "cached": self.rq_cached if self.rq_cached is not None else (
                 self.cached_pages, self.cached_pages * PAGE_SIZE + self.cached_tokens),
             "sam": self.sam,
+            "opt_tree_policy": self.opt_tree_policy,
             "loop_detector": self.loop_detector,
             "forced_ids": None if self.forced_ids is None else self.forced_ids[:, self.forced_index:],
             "filters_suspended": self.filters_suspended,
@@ -1666,7 +1673,11 @@ class Job:
                 if gen.pipeline is not None and len(self.sequences) == 1:
                     gen.pipeline.prefill(prefill_ids, params, self, to_output, then)
                 else:
-                    if to_output:
+                    pages = getattr(gen, "_page_replay", None)
+                    if (not to_output and pages is not None and pages(
+                            self, seq, prefill_ids, prefill_start, prefill_end, params)):
+                        then = None  # The graph also persisted the drafter's verified tap K/V.
+                    elif to_output:
                         gen.model.forward(input_ids = prefill_ids, params = params)
                     else:
                         gen.model.prefill(input_ids = prefill_ids, params = params)
@@ -1848,6 +1859,9 @@ class Job:
         self.pipeline_flush()
         self.drop_rolling_checkpoint()
         self.free_recurrent_state()
+        self.device_ids_buf = None
+        self.device_ids_valid = 0
+        self.current_device_ids = None
         for seq in self.sequences:
             if seq.allocated_pages is not None:
                 self.pagetable.deallocate_pages(seq.allocated_pages)
@@ -1858,10 +1872,16 @@ class Job:
         if not self.sampler.reqs_past_ids:
             return
         n = len(self.sequences[0].sequence_ids)
-        if self.pinned_ids is None:
-            max_ids = max(len(seq.sequence_ids) for seq in self.sequences) + self.max_new_tokens + 8
+        if self.pinned_ids is None or self.pinned_ids.shape[1] < n:
+            max_ids = max(n, max(len(seq.sequence_ids) for seq in self.sequences) + self.max_new_tokens + 8)
+            old_pin = self.pinned_ids
             self.pinned_ids = torch.empty((1, max_ids), dtype = torch.long, pin_memory = True)
-            self.pinned_ids_valid = 0
+            if old_pin is not None and self.pinned_ids_valid > 0:
+                keep = min(self.pinned_ids_valid, max_ids)
+                self.pinned_ids[:, :keep].copy_(old_pin[:, :keep])
+                self.pinned_ids_valid = keep
+            else:
+                self.pinned_ids_valid = 0
         # The sequence only grows by appending or shrinks by truncation (which clamps the
         # watermark), so the buffer is valid below the watermark and only the tail is staged
         if self.pinned_ids_valid < n:
@@ -1870,7 +1890,22 @@ class Job:
             )
             self.pinned_ids_valid = n
         self.current_pinned_ids = self.pinned_ids[:, :n]
-        self.current_device_ids = self.current_pinned_ids.to(self.logits_device, non_blocking = True)
+        # Savant #2 Finding #2: persistent device buffer with O(new) tail-only copy per token.
+        if (
+            self.device_ids_buf is None
+            or self.device_ids_buf.device != self.logits_device
+            or self.device_ids_buf.shape[1] < self.pinned_ids.shape[1]
+        ):
+            self.device_ids_buf = torch.empty(
+                (1, self.pinned_ids.shape[1]), dtype = torch.long, device = self.logits_device
+            )
+            self.device_ids_valid = 0
+        if self.device_ids_valid < n:
+            self.device_ids_buf[:, self.device_ids_valid : n].copy_(
+                self.pinned_ids[:, self.device_ids_valid : n], non_blocking = True
+            )
+            self.device_ids_valid = n
+        self.current_device_ids = self.device_ids_buf[:, :n]
 
 
     def activate(self):
@@ -2084,6 +2119,41 @@ class Job:
         beg, end = self.sam.accept_tensor(seq)
         self.sam_match = (n, beg, end)
         return beg, end
+
+
+    def get_hybrid_draft_multi(self, length: int):
+        """
+        Query recency-biased BC_SAM (last_end_ + earliest fallback) in one O(new_tokens) C++ call.
+        Returns (recent_toks, match_len, recency_dist, earliest_toks_or_None).
+        """
+        assert self.sam
+        seq = self.sequences[0].sequence_ids.torch()
+        n = seq.shape[-1]
+        if hasattr(self.sam, "accept_tensor_recent"):
+            r_beg, r_end, e_beg, e_end = self.sam.accept_tensor_recent(seq)
+            self.sam_match = (n, e_beg, e_end)
+        else:
+            e_beg, e_end = self.suffix_match(seq)
+            r_beg, r_end = e_beg, e_end
+        if r_end <= r_beg:
+            return None, 0, n, None
+        mlen = int(r_end - r_beg)
+        recency = int(n - r_end)
+
+        def _slice_cont(end_pos: int) -> list[int]:
+            cont = seq[0, end_pos:]
+            lag = cont.shape[-1]
+            if lag < length:
+                cont = cont.repeat(-(-length // lag))
+            return cont[:length].tolist()
+
+        recent_toks = _slice_cont(r_end)
+        earliest_toks = None
+        if e_end > e_beg and e_end != r_end and mlen >= 5:
+            et = _slice_cont(e_end)
+            if et and et[0] != recent_toks[0]:
+                earliest_toks = et
+        return recent_toks, mlen, recency, earliest_toks
 
 
     def get_hybrid_draft(self, length: int):

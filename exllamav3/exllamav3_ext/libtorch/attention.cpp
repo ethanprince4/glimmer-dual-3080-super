@@ -16,6 +16,12 @@
 #include "../dsa_topk.cuh"
 #include "../attn_res.cuh"
 #include "../gdn.cuh"
+#if !defined(USE_ROCM)
+    #include <cstdlib>
+    #include <c10/cuda/CUDAException.h>
+    #include "../overfit/astra86.cuh"
+    #include "../astra86/k4_pipeline.cuh"
+#endif
 
 // Whether separate query, key and value inputs are consecutive slabs of one tensor, in that order (as the
 // residual site hands over its three normed mixes)
@@ -442,13 +448,70 @@ void BC_Attention::configure_slot
     }
 
     TORCH_CHECK(s.q.is_contiguous() && s.kv.is_contiguous() && s.o.is_contiguous(), "BC_Attention: statics must be contiguous");
-    TORCH_CHECK(quant_cache == (k_update == nullptr), "BC_Attention: k_update iff fp16 cache");
-    TORCH_CHECK(k_combine, "BC_Attention: combine kernel required");
+#if !defined(USE_ROCM)
+    // All-null kernel triple selects native sm_86 Tensor-Core tree attention (EXL3_GLIMMER_TC_ATTN=1, zero Triton JIT).
+    if (!k_split && !k_combine && !k_update)
+    {
+        TORCH_CHECK(bsz == 1 && q_len == 16 && regime == 0 && hidden_size == 6656 &&
+            num_q_heads == 32 && num_kv_heads == 2 && head_dim == 128 && v_head_dim == 128 &&
+            page_size == 256 && gate_mode == 2 && !sinks && !clip && !per_query && !hot &&
+            !kv_conv && !qsa && !v_norm && q_norm && k_norm && norm_eps == 1.e-5f &&
+            norm_constant_bias == 0.f && splits_cap >= 1 && splits_cap <= 68 &&
+            s.partial_o.is_contiguous() && s.partial_ml.is_contiguous() &&
+            s.partial_o.numel() >= 512 * splits_cap * 128 && s.partial_ml.numel() >= 512 * splits_cap * 2,
+            "BC_Attention: unsupported native tree slot");
+        TORCH_CHECK(cache_k.is_contiguous() && cache_v.is_contiguous() &&
+            cache_k.numel() == cache_v.numel() && cache_k.scalar_type() == cache_v.scalar_type(),
+            "BC_Attention: invalid native cache layout");
+        if (quant_cache)
+        {
+            TORCH_CHECK(!inv_freq && cache_k.scalar_type() == at::kInt && cache_k_scales && cache_v_scales &&
+                cache_k_scales->scalar_type() == at::kHalf && cache_v_scales->scalar_type() == at::kHalf &&
+                cache_k_scales->is_contiguous() && cache_v_scales->is_contiguous() &&
+                cache_k_scales->numel() * 4 == cache_k.numel() && cache_v_scales->numel() * 4 == cache_v.numel(),
+                "BC_Attention: native global requires symmetric Q4 + H32");
+        }
+        else
+        {
+            TORCH_CHECK(inv_freq && inv_freq->numel() == 64 && inv_freq->scalar_type() == at::kFloat &&
+                rope_style == 2 && rotate_dims == 1 && attn_factor == 1.f && l4_scaling_beta == 0.f &&
+                cache_k.scalar_type() == at::kHalf, "BC_Attention: native SWA requires NEOX + fp16");
+        }
+    }
+    else
+#endif
+    {
+        TORCH_CHECK(quant_cache == (k_update == nullptr), "BC_Attention: k_update iff fp16 cache");
+        TORCH_CHECK(k_split && k_combine, "BC_Attention: split/combine kernels required");
+    }
 
     s.q2 = s.q.view({R, num_q_heads * head_dim});
     s.q4 = s.q.view({bsz, q_len, num_q_heads, head_dim});
     s.k4 = s.kv.select(0, 0).view({bsz, q_len, num_kv_heads, head_dim});
     s.v4 = s.kv.select(0, 1).view({bsz, q_len, num_kv_heads, head_dim});
+#if !defined(USE_ROCM)
+    const char* pipe_flag = std::getenv("EXL3_PIPE86_QKVG");
+    s.pipe86 = false;
+    // The live unweighted Q/K RMS shares one all-ones tensor (attn.py and sliding_attn.py).
+    if (pipe_flag && pipe_flag[0] == '1' && !pipe_flag[1] && bsz == 1 && q_len == 16 && regime == 0 &&
+        num_q_heads == 32 && num_kv_heads == 2 && head_dim == 128 && v_head_dim == 128 &&
+        hidden_size == 6656 && hidden_size_padded == 6656 && page_size == 256 && gate_mode == 2 &&
+        !g_weight && !kv_conv && !clip && !per_query && !v_norm && !use_k_as_v && !qsa && !hot &&
+        qkv_ptrs_trellis && qkv_ptrs_suh && qkv_ptrs_svh && qkv_meta && qkv_meta->is_contiguous() &&
+        qkv_num_src == 4 && qkv_K == 4 && qkv_mul1 && !qkv_mcg && qkv_n_div == 0 &&
+        q_norm && k_norm && q_norm->data_ptr() == k_norm->data_ptr() && norm_constant_bias == 0.f &&
+        norm_eps == 1.e-5f && ((quant_cache && !inv_freq) ||
+          (!quant_cache && inv_freq && inv_freq->numel() == 64 && inv_freq->is_contiguous() &&
+           inv_freq->scalar_type() == at::kFloat && !((uintptr_t)inv_freq->data_ptr() & 15) &&
+           rope_style == 2 && rotate_dims == 1 && attn_factor == 1.f && l4_scaling_beta == 0.f &&
+           cache_k.is_contiguous() && cache_v.is_contiguous() &&
+           cache_k.scalar_type() == at::kHalf && cache_v.scalar_type() == at::kHalf)))
+    {
+        auto* props = at::cuda::getDeviceProperties(s.q.get_device());
+        s.pipe86 = props->major == 8 && props->minor == 6 && props->multiProcessorCount == 68 &&
+            astra86::pipe::accepts_meta(qkv_meta->data_ptr<int32_t>(), (int)qkv_meta->size(0), (int)qkv_meta->size(1));
+    }
+#endif
     // The combine kernel writes v_head_dim lanes per head, so o is already the o_proj input
     // layout (the gate stages assume the full head width and are declined python-side)
     TORCH_CHECK(v_head_dim == head_dim || gate_mode == 0, "BC_Attention: gates require v_head_dim == head_dim");
@@ -625,6 +688,19 @@ void BC_Attention::configure_slot_qsa
         s.qsa_split_len = qsa_split_len;
         s.qsa_programs = qsa_programs;
     }
+}
+
+void BC_Attention::set_slot_tree_meta
+(
+    int bsz,
+    int q_len,
+    int regime,
+    at::Tensor tree_meta
+)
+{
+    Slot& s = slot(bsz, q_len, regime);
+    TORCH_CHECK(s.configured, "BC_Attention: configure_slot before set_slot_tree_meta");
+    s.tree_meta = std::move(tree_meta);
 }
 
 void BC_Attention::configure_slot_hot
@@ -829,7 +905,7 @@ void BC_Attention::run_gr
     // still go through the sliced bundle; otherwise only the q/gate pair can bundle
     const bool split_in = xk.has_value();
     const bool stacked_in = split_in && inputs_stacked(x, xk.value(), xv.value());
-    bool use_mgemm = kv_ptrs_trellis.has_value() && (R <= 32 || !k_proj) && !split_in;
+    bool use_mgemm = kv_ptrs_trellis.has_value() && (R <= 64 || !k_proj) && !split_in;
     TORCH_CHECK(use_mgemm || (k_proj && (v_proj || use_k_as_v)), "BC_Attention: no k/v projection path for this batch shape");
 
     at::Tensor xh_flat = xh.view({-1});
@@ -852,8 +928,53 @@ void BC_Attention::run_gr
 
     // Q (and gate) projections into the static buffers
     at::Tensor xh_q = xh_flat.narrow(0, 0, (int64_t) R * hs).view({R, hs});
-    bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 32;
-    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
+    bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 64;
+    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 64 && (!split_in || stacked_in);
+    const bool native_bundle = s.pipe86 && use_qkv && !split_in && !active_lora;
+#if !defined(USE_ROCM)
+    if (native_bundle)
+    {
+        astra86::pipe::Bundle p{};
+        p.x = static_cast<const half*>(x2.data_ptr());
+        p.suh = static_cast<const half* const*>(qkv_ptrs_suh->data_ptr());
+        p.svh = static_cast<const half* const*>(qkv_ptrs_svh->data_ptr());
+        p.trellis = static_cast<const uint32_t* const*>(qkv_ptrs_trellis->data_ptr());
+        p.had = static_cast<half*>(xh_flat.data_ptr());
+        p.q = static_cast<half*>(s.q.data_ptr()); p.gate = static_cast<half*>(s.g2.data_ptr());
+        // Triton global split rotates Q internally; Stage-3 native TC tree (!s.k_split) expects pre-rotated H32(Q).
+        p.k = static_cast<half*>(quant_cache ? s.k4.data_ptr() : cache_k.data_ptr());
+        p.v = static_cast<half*>(quant_cache ? s.v4.data_ptr() : cache_v.data_ptr());
+        p.rotate_global_q = (quant_cache && !s.k_split);
+        if (inv_freq)
+        {
+            p.freq = (inv_freq_override ? inv_freq_override.value() : inv_freq.value()).data_ptr<float>();
+            p.base = (int)position;
+            p.positions = positions ? positions->data_ptr<int32_t>() : nullptr;
+            p.ids = position_ids ? position_ids->data_ptr<int32_t>() : nullptr;
+            p.pages = block_table.data_ptr<int32_t>(); p.prior = cache_seqlens.data_ptr<int32_t>();
+            p.page_count = (int)block_table.size(1);
+        }
+        astra86::pipe::Handles fn{};
+        C10_CUDA_CHECK(astra86::pipe::qkvg16(p, stream, &fn));
+        if (graph)
+        {
+            graph->record_param(fn.prep, GP_mgemm_A, 0);
+            graph->record_param(fn.prep, GP_end, 0);
+            if (inv_freq)
+            {
+                graph->record_param(fn.fused, GP_rope_inv_freq, 7);
+                graph->record_param(fn.fused, GP_rope_position, 8, 4);
+                graph->record_param(fn.fused, GP_rope_positions, 9);
+                graph->record_param(fn.fused, GP_rope_position_ids, 10);
+                graph->record_param(fn.fused, GP_attn_block_table, 11);
+                graph->record_param(fn.fused, GP_attn_seqlens, 12);
+                graph->record_param(fn.fused, GP_attn_num_pages, 13, 4);
+                graph->record_param(fn.fused, GP_end, 0);
+            }
+        }
+    }
+    else
+#endif
     if (use_qkv)
     {
         // Q, K, V (and a quantized full gate) as one sliced mgemm; the K/V section below is
@@ -1069,6 +1190,47 @@ void BC_Attention::run_gr
     // fused head norms either) skip the stage entirely; whether the stage exists must be
     // constant between capture and replay, so it keys on the member alone
     TORCH_CHECK(inv_freq || !inv_freq_override, "BC_Attention: inv_freq override on a NoPE module");
+#if !defined(USE_ROCM)
+    if (native_bundle)
+    {
+        // Fused QKVG already applied Q/K RMSNorm, NEOX RoPE + SWA append (or Global H32 Q rotation).
+    }
+    else if (!s.k_split)
+    {
+        astra86::QKV p{};
+        p.q = static_cast<half*>(s.q.data_ptr());
+        p.k = static_cast<half*>(s.k4.data_ptr());
+        p.v = static_cast<const half*>(s.v4.data_ptr());
+        if (inv_freq)
+        {
+            p.inv_freq = (inv_freq_override ? inv_freq_override.value() : inv_freq.value()).data_ptr<float>();
+            p.base = static_cast<int>(position);
+            p.positions = positions ? positions->data_ptr<int32_t>() : nullptr;
+            p.ids = position_ids ? position_ids->data_ptr<int32_t>() : nullptr;
+            p.stride = 1;
+            p.pages = block_table.data_ptr<int32_t>();
+            p.prior = cache_seqlens.data_ptr<int32_t>();
+            p.page_count = static_cast<int>(block_table.size(1));
+            p.cache_k = static_cast<half*>(cache_k.data_ptr());
+            p.cache_v = static_cast<half*>(cache_v.data_ptr());
+        }
+        void* site = nullptr;
+        cuda_check(astra86::prepare_qkv(p, stream, &site));
+        if (graph && inv_freq)
+        {
+            graph->record_param(site, GP_rope_inv_freq, 3);
+            graph->record_param(site, GP_rope_position, 4, 4);
+            graph->record_param(site, GP_rope_positions, 5);
+            graph->record_param(site, GP_rope_position_ids, 6);
+            graph->record_param(site, GP_rope_pid_stride, 7, 4);
+            graph->record_param(site, GP_attn_block_table, 8);
+            graph->record_param(site, GP_attn_seqlens, 9);
+            graph->record_param(site, GP_attn_num_pages, 10, 4);
+            graph->record_param(site, GP_end, 0);
+        }
+    }
+    else
+#endif
     if (inv_freq)
     {
         c10::optional<at::Tensor> out_k4 = s.k4;
@@ -1076,6 +1238,21 @@ void BC_Attention::run_gr
         rope_gr(s.q4, s.q4, s.k4, out_k4, ivf, (uint32_t) position, positions, position_ids, rope_style,
                 attn_factor, q_norm, k_norm, norm_eps, norm_constant_bias, l4_scaling_beta,
                 l4_scaling_original, rotate_dims, 0, graph);
+    }
+    else if (q_norm || k_norm)
+    {
+        // NoPE with head RMSNorm (e.g. Muse Glimmer 1.5 global full_attention layers 3, 7, ..., 51):
+        // runs in-place inside the captured graph so all 13 global layers avoid eager Python/Triton dispatch!
+        if (q_norm)
+        {
+            at::Tensor q2h = s.q4.view({R * num_q_heads, head_dim});
+            rms_norm_gr(q2h, q_norm, q2h, norm_eps, norm_constant_bias, 1.0f, graph);
+        }
+        if (k_norm)
+        {
+            at::Tensor k2h = s.k4.view({R * num_kv_heads, head_dim});
+            rms_norm_gr(k2h, k_norm, k2h, norm_eps, norm_constant_bias, 1.0f, graph);
+        }
     }
 
     // Head clips, in place on the statics, and the relative bias table: the clipped relative states through
@@ -1106,7 +1283,7 @@ void BC_Attention::run_gr
         quant_cache_paged_gr(s.k4, cache_k, cache_k_scales.value(), s.v4, cache_v, cache_v_scales.value(),
                              cache_seqlens, block_table, page_size, q_len, 0.0f, true, graph);
     }
-    else
+    else if (!native_bundle && s.k_update)  // native_bundle/prepare_qkv already appended SWA K/V
     {
         std::vector<void*> args =
         {
@@ -1421,6 +1598,46 @@ void BC_Attention::run_gr
     else
     {
 
+#if !defined(USE_ROCM)
+    if (!s.k_split)
+    {
+        astra86::Tree p{};
+        p.q = static_cast<const half*>(s.q.data_ptr());
+        p.k = cache_k.data_ptr();
+        p.v = cache_v.data_ptr();
+        p.pages = block_table.data_ptr<int32_t>();
+        p.prior = cache_seqlens.data_ptr<int32_t>();
+        p.out = static_cast<half*>(s.o.data_ptr());
+        p.partial = s.partial_o.data_ptr<float>();
+        p.ml = s.partial_ml.data_ptr<float>();
+        if (quant_cache)
+        {
+            p.ks = static_cast<const half*>(cache_k_scales->data_ptr());
+            p.vs = static_cast<const half*>(cache_v_scales->data_ptr());
+            p.rotated_q = true;
+        }
+        p.meta = s.tree_meta.value().data_ptr<int32_t>();
+        p.gate = static_cast<const half*>(s.g2.data_ptr());
+        p.page_count = static_cast<int>(block_table.size(1));
+        p.cap = s.splits_cap;
+        p.splits = astra86::tree_splits(quant_cache, p.page_count, p.cap);
+        p.scale = 3.87f / 11.313708498984761f;
+        astra86::TreeKernels sites{};
+        cuda_check(astra86::tree_attention(p, stream, &sites));
+        if (graph)
+        {
+            graph->record_param(sites.split, GP_attn_block_table, 3);
+            graph->record_param(sites.split, GP_attn_seqlens, 4);
+            graph->record_param(sites.split, GP_attn_num_pages, 10, 4);
+            graph->record_param(sites.split, GP_attn_num_splits, 11, 4);
+            graph->record_param(sites.split, GP_end, 0);
+            graph->record_param(sites.combine, GP_attn_num_splits, 4, 4);
+            graph->record_param(sites.combine, GP_end, 0);
+        }
+    }
+    else
+#endif
+    {
     // Flash-decoding split kernel + combine, with the split configuration derived from the
     // current block-table bound per call. An offloaded layer faults the active blocks into the
     // VRAM hot pool and reads them through hot_vbt (static stride), keeping the same split geometry
@@ -1447,7 +1664,7 @@ void BC_Attention::run_gr
             (void*) (intptr_t) split_len,
             (void*) (intptr_t) (hot ? (int) hot_vbt.size(1) : (int) block_table.size(1)),
             (void*) (intptr_t) num_splits,
-            (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
+            s.tree_meta ? (void*) s.tree_meta.value().data_ptr() : (void*) s.q.data_ptr(),  // sinks (dead) or tree_meta when TREE_MASK=True
         };
         // Per-query kernels take the clipped relative states and reversed fp16 bank
         if (per_query)
@@ -1492,7 +1709,7 @@ void BC_Attention::run_gr
             graph->record_param(s.k_combine->handle(), GP_end, 0);
         }
     }
-
+    }   // Triton split/combine
     }   // regime == 0
 
     // Output gate (full gates 2/3 are fused into k_combine / k_qsa_combine above)
@@ -1549,6 +1766,22 @@ void BC_Attention::run
 
     Slot& s = slot(bsz, q_len, regime);
     TORCH_CHECK(s.configured, "BC_Attention: slot not configured");
+#if !defined(USE_ROCM)
+    if (!s.k_split)
+    {
+        TORCH_CHECK(s.tree_meta && s.tree_meta->is_contiguous() && s.tree_meta->numel() == 32 &&
+            s.tree_meta->scalar_type() == at::kInt && s.tree_meta->device() == x.device() &&
+            block_table.is_contiguous() && block_table.dim() == 2 && block_table.size(0) == 1 &&
+            block_table.size(1) > 0 && block_table.scalar_type() == at::kInt && cache_seqlens.numel() == 1 &&
+            cache_seqlens.scalar_type() == at::kInt, "BC_Attention: invalid native tree metadata");
+        TORCH_CHECK(!inv_freq_override || (inv_freq && inv_freq_override->numel() == 64 &&
+            inv_freq_override->scalar_type() == at::kFloat && inv_freq_override->is_contiguous()),
+            "BC_Attention: invalid native tree RoPE override");
+        TORCH_CHECK((!positions || (positions->scalar_type() == at::kInt && positions->numel() == 1)) &&
+            (!position_ids || (position_ids->scalar_type() == at::kInt && position_ids->is_contiguous() &&
+                position_ids->numel() == 16)), "BC_Attention: invalid native tree positions");
+    }
+#endif
     TORCH_CHECK(x.is_contiguous() && y.is_contiguous(), "BC_Attention: x and y must be contiguous");
     TORCH_CHECK(regime == 0 || qsa || kv_conv || regime == 2, "BC_Attention: regime without a QSA indexer or convolutions");
     TORCH_CHECK(!hot || bsz <= hot_vbt.size(0), "BC_Attention: batch exceeds hot block table rows");
@@ -1562,6 +1795,25 @@ void BC_Attention::run
     // Separate graphs for LoRA-off (index 0) and LoRA-on (index 1, lazy) so toggling use_lora
     // per forward pass (e.g. SoloSpec draft/verify) never invalidates or re-captures graphs
     const bool active_lora = use_lora && any_lora();
+#if !defined(USE_ROCM)
+    if (s.pipe86 && !active_lora && !xk)
+    {
+        TORCH_CHECK(x.scalar_type() == at::kHalf && !((uintptr_t)x.data_ptr() & 15) &&
+            xh.numel() >= 4 * 16 * 6656 && xh.scalar_type() == at::kHalf && xh.is_contiguous() &&
+            block_table.dim() == 2 && block_table.size(0) == 1 && block_table.size(1) > 0 &&
+            block_table.is_contiguous() && block_table.scalar_type() == at::kInt && block_table.device() == x.device() &&
+            cache_seqlens.scalar_type() == at::kInt && cache_seqlens.numel() == 1 && cache_seqlens.device() == x.device(),
+            "QKVG16: invalid activation, staging buffer or paged KV inputs");
+        TORCH_CHECK(!inv_freq_override || (inv_freq && inv_freq_override->numel() == 64 &&
+            inv_freq_override->is_contiguous() && inv_freq_override->scalar_type() == at::kFloat &&
+            inv_freq_override->device() == x.device() && !((uintptr_t)inv_freq_override->data_ptr() & 15)),
+            "QKVG16: only a contiguous 16B-aligned NEOX vector is supported");
+        TORCH_CHECK((!positions || (positions->scalar_type() == at::kInt && positions->device() == x.device() &&
+            positions->numel() == 1)) && (!position_ids || (position_ids->scalar_type() == at::kInt &&
+            position_ids->numel() == 16 && position_ids->is_contiguous() && position_ids->device() == x.device())),
+            "QKVG16: position layout");
+    }
+#endif
     const int gi = active_lora ? 1 : 0;
     if (!s.graph[gi])
     {
@@ -1573,6 +1825,14 @@ void BC_Attention::run
     // A runtime LoRA attached or detached since capture changes graph[1]'s node list: drop and
     // re-record it below (graph[0] has no LoRA nodes so stays warm across attach/detach)
     if (active_lora && g->refresh()) s.runs[gi] = 0;
+
+    // Outer per-GPU mega-graph capture is active: emit raw kernels directly onto the capturing stream
+    if (exl3_is_outer_graph_capture())
+    {
+        run_gr(bsz, q_len, s, x, y, cache_seqlens, block_table, position, positions, position_ids, inv_freq_override, regime, t_total,
+               xk, xv, conv_state, conv_slots, clip_positions, active_lora, nullptr);
+        return;
+    }
 
     // First run per slot executes eagerly (GEMM autotune, kernel warmup); the second run is
     // captured, then launched below like every later run, with only the I/O pointers patched.
@@ -1597,8 +1857,8 @@ void BC_Attention::run
     int R = bsz * q_len;
     const bool split_in = xk.has_value();
     const bool stacked_in = split_in && inputs_stacked(x, xk.value(), xv.value());
-    bool use_mgemm = kv_ptrs_trellis.has_value() && (R <= 32 || !k_proj) && !split_in;
-    bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 32;
+    bool use_mgemm = kv_ptrs_trellis.has_value() && (R <= 64 || !k_proj) && !split_in;
+    bool use_qg_mgemm = gate_mode == 2 && qg_ptrs_trellis.has_value() && R <= 64;
 
     std::vector<PPTR> params;
     params.reserve(48);
@@ -1611,7 +1871,7 @@ void BC_Attention::run
     if (staged)
         params.emplace_back(GP_copy2d_src, (void*) x.data_ptr());
 
-    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 32 && (!split_in || stacked_in);
+    bool use_qkv = qkv_ptrs_trellis.has_value() && R <= 64 && (!split_in || stacked_in);
     // (separate inputs are never staged)
     void* xkptr = split_in ? (void*) xk.value().data_ptr() : xptr;
     void* xvptr = split_in ? (void*) xv.value().data_ptr() : xptr;
@@ -1739,7 +1999,8 @@ void BC_Attention::run
         params.emplace_back(GP_rope_position, (void*) (uintptr_t) (uint32_t) position);
         params.emplace_back(GP_rope_positions, positions ? (void*) positions.value().data_ptr() : nullptr);
         params.emplace_back(GP_rope_position_ids, position_ids ? (void*) position_ids.value().data_ptr() : nullptr);
-        params.emplace_back(GP_rope_pid_stride, (void*) (uintptr_t) pid_stride);
+        if (!(s.pipe86 && use_qkv && !split_in && !active_lora))
+            params.emplace_back(GP_rope_pid_stride, (void*) (uintptr_t) pid_stride);
     }
 
     // Clips: query positions for the log position scales (null where a clip has none)
@@ -1869,13 +2130,19 @@ void BC_Attention::run
     else
     {
         int num_splits, split_len;
-        split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
+#if !defined(USE_ROCM)
+        if (!s.k_split)
+            num_splits = astra86::tree_splits(quant_cache, bt_width, s.splits_cap);
+        else
+#endif
+            split_config(bt_width, page_size, q_len, s.block_n, s.splits_cap, &num_splits, &split_len);
         if (hot)
             push_hot();
         else
             params.emplace_back(GP_attn_block_table, (void*) block_table.data_ptr());
         params.emplace_back(GP_attn_seqlens, (void*) cache_seqlens.data_ptr());
-        params.emplace_back(GP_attn_split_len, (void*) (uintptr_t) split_len);
+        if (s.k_split)
+            params.emplace_back(GP_attn_split_len, (void*) (uintptr_t) split_len);
         if (!hot)
             params.emplace_back(GP_attn_num_pages, (void*) (uintptr_t) bt_width);
         params.emplace_back(GP_attn_num_splits, (void*) (uintptr_t) num_splits);

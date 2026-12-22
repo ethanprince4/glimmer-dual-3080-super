@@ -11,7 +11,7 @@ namespace py = pybind11;
 
 // Rows the statics of the one-call decode paths are sized for, on every backend. Must match MAX_BSZN in
 // modules/mlp.py. Which batches take those paths is DECODE_MAX_BSZ (util/backend.py)
-#define MAX_BSZN 32
+#define MAX_BSZN 64
 
 // Gate and up projections run as one fused MGEMM when the pointer tables are given, otherwise
 // as two separate GEMV/GEMM calls -- for num_tokens > 1 these go directly through exl3_gemm_gr
@@ -44,6 +44,7 @@ struct BC_GatedMLP
     // graph_bszN_lora holds the adapted graphs lazily so toggling use_lora never invalidates either
     Graph graph_bszN[MAX_BSZN];
     std::unique_ptr<Graph> graph_bszN_lora[MAX_BSZN];
+    bool fused_reg_m16[MAX_BSZN] = {};
 
     bool any_lora() const
     {

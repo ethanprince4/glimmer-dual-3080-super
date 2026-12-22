@@ -5,6 +5,8 @@ import torch
 
 from ..modules.attn import prepare_for_attn
 from ..modules.hyperconnections import hc_flush
+from ..ext import exllamav3_ext as ext
+from ..util.glimmer_overfit_glue import flag_fused_norms, verify_head_forward
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.memory import (
     set_memory_fraction_reserve,
@@ -634,6 +636,14 @@ class Model_LSMixin(ABC):
             if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
                 x = x[..., -num:, :].contiguous()
             x = module.prepare_for_device(x, params)
+            if (
+                i == b - 2 and b == len(mods) and params.get("_glimmer_verify") is not None
+                and getattr(self, "glimmer_target", False) and not params.get("skip_lm_head")
+            ):
+                ids = verify_head_forward(ext, module, mods[i + 1][0], x, params, params["_glimmer_verify"])
+                if ids is not None:
+                    params["_glimmer_verify_ids"] = True
+                    return ids
             patched = "forward" in module.__dict__
             if patched:
                 pending = params.pop("resid_pending", None)
@@ -648,6 +658,15 @@ class Model_LSMixin(ABC):
                 type(nxt) is TransformerBlock and nxt.device == module.device and
                 "forward" not in nxt.__dict__
             )
+            if flag_fused_norms():
+                if params["resid_defer"] and getattr(nxt, "glimmer_target", False):
+                    params["_glimmer_next_norm"] = nxt.attn_norm
+                elif (
+                    not patched and nxt is not None and getattr(module, "module_name", None) == "DFlash2Block"
+                    and getattr(nxt, "module_name", None) == "DFlash2Block" and nxt.device == module.device
+                    and "forward" not in nxt.__dict__
+                ):
+                    params["_glimmer_dflash_next_norm"] = nxt.attn_norm
             x = module.forward(x, params)
         return x
 

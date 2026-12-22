@@ -4,6 +4,9 @@
 #include <cooperative_groups.h>
 namespace cg = cooperative_groups;
 #include "exl3_devctx.cuh"
+#if !defined(USE_ROCM)
+#include "../astra86/sol_ptx_l2.cuh"
+#endif
 #include "../util.h"
 #include "../util.cuh"
 
@@ -82,6 +85,13 @@ void* DevCtx::get_ws(int device)
         c10::cuda::CUDAGuard guard(device);
         cudaError_t e = cudaMalloc(&ws[device], WORKSPACE_SIZE);
         TORCH_CHECK(e == cudaSuccess, "exl3 workspace allocation failed on device ", device, ": ", cudaGetErrorString(e));
+#if !defined(USE_ROCM)
+        size_t persist_b = sol_bw::env_l2_persist_bytes();
+        if (persist_b > 0) {
+            cudaStream_t st = at::cuda::getCurrentCUDAStream(device).stream();
+            (void)sol_bw::configure_l2_persisting_window(device, st, ws[device], persist_b, persist_b, 1.0f);
+        }
+#endif
     }
     return ws[device];
 }
@@ -126,4 +136,5 @@ void prepare_ctx(int device)
     DevCtx::instance().get_cc(device);
     DevCtx::instance().get_smem_max(device);
     DevCtx::instance().get_locks(device);
+    DevCtx::instance().get_ws(device);
 }

@@ -20,6 +20,7 @@ from .. import Module, Linear, RMSNorm, Attention, GatedMLP
 from ...util.tensor import to2
 
 from ...ext import exllamav3_ext as ext
+from ...util.glimmer_overfit_glue import flag_fused_norms, astra86_conv_prepare
 
 # EXL3_DFLASH2_HOST_CB: keep the selector codebooks (raw fp16/bf16 [vocab, rank]) in pinned
 # host RAM and serve the CUDA kernels through a zero-copy device alias, exactly like
@@ -76,6 +77,15 @@ def _grouped_dynamic_convolve(
         ext.dflash2_dynconv(hidden, dynamic, base, residual, group_size, True)
         return residual
     output = torch.empty_like(hidden)
+    if (
+        flag_fused_norms() and group_size == 16 and base.shape[0] == 2
+        and hidden.dtype == torch.half and dynamic.dtype == torch.half
+        and base.dtype in (torch.bfloat16, torch.half)
+        and hidden.shape[-1] % 16 == 0
+        and hasattr(ext, "glimmer_dflash2_dynconv_prepare_vec")
+    ):
+        ext.glimmer_dflash2_dynconv_prepare_vec(hidden, dynamic, base.contiguous(), output)
+        return output
     ext.dflash2_dynconv(hidden, dynamic, base, output, group_size, False)
     return output
 
@@ -157,6 +167,9 @@ class DFlash2DynConv(Module):
     def prepare(self, x: torch.Tensor, params: dict):
         """x [b, l, H] (post-norm) -> (convolved half, finish-time dynamic half)"""
         x = x.half()
+        fused = astra86_conv_prepare(ext, self, x, params)
+        if fused is not None:
+            return fused
         dyn = self.proj.forward(x, params)
         dyn = dyn.view(*x.shape[:-1], 2, self.kernel_size, self.groups)
         y = _grouped_dynamic_convolve(
@@ -220,15 +233,60 @@ class DFlash2Block(Module):
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype = None):
         x = x.float() if x.dtype != torch.float else x
-        y = self.attn_norm.forward(x, params, out_dtype = torch.half)
+        fuse = (
+            flag_fused_norms()
+            and x.is_cuda and x.is_contiguous() and x.shape[-1] == 6656
+            and hasattr(ext, "glimmer_dflash2_dynconv_finish_rmsnorm")
+        )
+        next_norm = params.pop("_glimmer_dflash_next_norm", None) if fuse else None
+        if fuse and "_glimmer_dflash_normed" in params:
+            y = params.pop("_glimmer_dflash_normed")
+        else:
+            y = self.attn_norm.forward(x, params, out_dtype = torch.half)
         y, kernel = self.attn_conv.prepare(y, params)
         y = self.attn.forward(y, params)
-        x = self.attn_conv.finish(y, kernel, residual = x)
 
-        y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
+        if (
+            fuse and y.is_cuda and y.dtype in (torch.half, torch.float) and kernel.dtype == torch.half
+            and self.attn_conv.group_size == 16 and self.attn_conv.kernel_size == 2
+            and self.mlp_norm is not None and self.mlp_norm.weight is not None
+            and self.mlp_norm.constant_scale == 1.0 and "forward" not in vars(self.mlp_norm)
+            and self.mlp_norm.weight.dtype in (torch.bfloat16, torch.half)
+        ):
+            y_mlp = torch.empty(x.shape, dtype = torch.half, device = x.device)
+            ext.glimmer_dflash2_dynconv_finish_rmsnorm(
+                y.contiguous(), kernel, self.attn_conv.base_kernel[1].contiguous(), x,
+                self.mlp_norm.weight.data, y_mlp,
+                float(self.mlp_norm.rms_norm_eps), float(self.mlp_norm.constant_bias),
+            )
+            y = y_mlp
+        else:
+            x = self.attn_conv.finish(y, kernel, residual = x)
+            y = self.mlp_norm.forward(x, params, out_dtype = torch.half)
+
         y, kernel = self.mlp_conv.prepare(y, params)
         y = self.mlp.forward(y, params)
-        x = self.mlp_conv.finish(y, kernel, residual = x)
+        if (
+            fuse and y.is_cuda and y.dtype in (torch.half, torch.float) and kernel.dtype == torch.half
+            and self.mlp_conv.group_size == 16 and self.mlp_conv.kernel_size == 2
+        ):
+            use_next = (
+                next_norm is not None and next_norm.weight is not None
+                and next_norm.constant_scale == 1.0 and "forward" not in vars(next_norm)
+                and next_norm.weight.dtype in (torch.bfloat16, torch.half)
+                and (out_dtype is None or out_dtype == torch.float)
+            )
+            y_next = torch.empty(x.shape, dtype = torch.half, device = x.device) if use_next else None
+            ext.glimmer_dflash2_dynconv_finish_rmsnorm(
+                y.contiguous(), kernel, self.mlp_conv.base_kernel[1].contiguous(), x,
+                next_norm.weight.data if use_next else None, y_next,
+                float(next_norm.rms_norm_eps) if use_next else 1e-6,
+                float(next_norm.constant_bias) if use_next else 0.0,
+            )
+            if y_next is not None:
+                params["_glimmer_dflash_normed"] = y_next
+        else:
+            x = self.mlp_conv.finish(y, kernel, residual = x)
 
         return to2(x, out_dtype, torch.float)
 
@@ -411,6 +469,210 @@ class DFlash2Selector(Module):
         gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
         cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
         return self._walk(hidden, gate, unary, cands, anchor_ids.long(), return_confidence, cuda)
+
+
+    def tree16_block(
+        self,
+        hidden: torch.Tensor,
+        logits: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        temp_scale: float = 1.65,
+        vocab_size: int | None = None,
+        scale: float = 1.0,
+        softcap: float = 0.0,
+        tree_size: int = 16,
+        force_spine: bool = False,
+        hint_tokens: torch.Tensor | None = None,
+        hint_match_len: int = 0,
+        opt = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build a speculative tree from draft block logits + pairwise selector
+        (supports Unified V3 OPT-Tree + ZE Margin with exact tail_lse, packed multi-batch,
+        fixed-graph burst hints, and legacy v1 fallback)."""
+        vocab_size = vocab_size or logits.shape[-1]
+        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
+        anchor_ids = anchor_ids.long()
+        bsz, rows = logits.shape[:2]
+        cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
+        # H2: V3 / ZE Margin kernels are single-anchor M=16 without graph-carrier hints.
+        opt_use = opt if (opt is not None and bsz == 1 and tree_size == 16 and hint_match_len != -1) else None
+        tail_lse = None
+        eff_temp = float(opt_use.cal.temperature) if opt_use is not None else float(temp_scale)
+        inv_temp = (1.0 / eff_temp) if eff_temp > 1e-6 else 1.0
+        lse_inv_temp = (
+            opt_use.ze.tail_lse_inv_temp(inv_temp)
+            if (opt_use is not None and getattr(opt_use, "ze_active", False))
+            else inv_temp
+        )
+        want_lse = (
+            opt_use is not None
+            and opt_use.enable_tail_lse
+            and hasattr(ext, "dflash2_opt_tree_v3")
+        )
+        if cuda and self.top_k in (8, 16, 32) and logits.stride(-1) == 1:
+            unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
+            cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
+            if want_lse:
+                if opt_use.tail_lse is not None and opt_use.tail_lse.device == hidden.device and opt_use.tail_lse.shape == (bsz, rows):
+                    tail_lse = opt_use.tail_lse
+                else:
+                    tail_lse = torch.empty((bsz, rows), dtype = torch.float, device = hidden.device)
+                ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands, tail_lse, lse_inv_temp)
+            else:
+                ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands)
+        else:
+            logits = logits[..., :vocab_size].float() * scale
+            if softcap > 0.0:
+                logits = torch.tanh(logits / softcap) * softcap
+            unary, cands = torch.topk(logits, self.top_k, dim = -1, sorted = False)
+        return self._tree(
+            hidden, gate, unary, cands, anchor_ids, temp_scale, tree_size, force_spine,
+            hint_tokens, hint_match_len, opt = opt_use, tail_lse = tail_lse,
+            tail_lse_inv_temp = lse_inv_temp,
+        )
+
+
+    def tree16_candidates(
+        self,
+        hidden: torch.Tensor,
+        unary: torch.Tensor,
+        cands: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        temp_scale: float = 1.65,
+        tree_size: int = 16,
+        force_spine: bool = False,
+        hint_tokens: torch.Tensor | None = None,
+        hint_match_len: int = 0,
+        opt = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
+        return self._tree(
+            hidden, gate, unary, cands, anchor_ids.long(), temp_scale, tree_size, force_spine,
+            hint_tokens, hint_match_len, opt = opt, tail_lse = None, tail_lse_inv_temp = 0.0,
+        )
+
+
+    def _tree(
+        self,
+        hidden,
+        gate,
+        unary,
+        cands,
+        anchor_ids,
+        temp_scale: float,
+        tree_size: int = 16,
+        force_spine: bool = False,
+        hint_tokens: torch.Tensor | None = None,
+        hint_match_len: int = 0,
+        opt = None,
+        tail_lse: torch.Tensor | None = None,
+        tail_lse_inv_temp: float = 0.0,
+    ):
+        dev = hidden.device
+        bsz = int(unary.shape[0])
+        rows = bsz * tree_size
+        out_ids = torch.empty((rows,), dtype = torch.long, device = dev)
+        out_parent = torch.empty((rows,), dtype = torch.int32, device = dev)
+        out_depth = torch.empty((rows,), dtype = torch.int32, device = dev)
+        out_meta = torch.empty((2 * rows,), dtype = torch.int32, device = dev)
+        # C9 / H2: V3 OPT-Tree & ZE Margin strictly require single-anchor M=16 and no graph hint carrier.
+        if opt is not None and bsz == 1 and tree_size == 16 and hint_match_len != -1:
+            if getattr(opt, "ze_active", False) and hasattr(ext, "dflash2_ze_margin_tree_v3"):
+                ze_spec = opt.ze.spec
+                ext.dflash2_ze_margin_tree_v3(
+                    unary.float().contiguous(),
+                    cands.long().contiguous(),
+                    gate.contiguous(),
+                    self.pred_codebook,
+                    self.succ_codebook,
+                    anchor_ids.to(dev, non_blocking = anchor_ids.is_pinned()).contiguous(),
+                    tail_lse.view(-1).contiguous() if (tail_lse is not None and opt.enable_tail_lse) else None,
+                    float(tail_lse_inv_temp),
+                    opt.paths,
+                    int(opt.trail_flags),
+                    opt.ze.seeds_dev,
+                    float(opt.ze.logit_scale),
+                    float(ze_spec.inv_temp),
+                    float(ze_spec.minp_log),
+                    int(ze_spec.top_k),
+                    float(ze_spec.top_p),
+                    float(ze_spec.inv_temp_filter),
+                    float(ze_spec.uncertainty),
+                    float(ze_spec.drift),
+                    float(ze_spec.fallback),
+                    float(opt.cal.temperature),
+                    float(opt.cal.alpha),
+                    int(opt.stop_tokens[0]),
+                    int(opt.stop_tokens[1]),
+                    bool(force_spine),
+                    bool(opt.enable_fork_opt),
+                    bool(opt.enable_bayes_sam),
+                    out_ids,
+                    out_parent,
+                    out_depth,
+                    out_meta,
+                    opt.trace if opt.enable_calib else None,
+                )
+                return out_ids.unsqueeze(0), out_parent, out_depth, out_meta
+            if hasattr(ext, "dflash2_opt_tree_v3"):
+                ext.dflash2_opt_tree_v3(
+                    unary.float().contiguous(),
+                    cands.long().contiguous(),
+                    gate.contiguous(),
+                    self.pred_codebook,
+                    self.succ_codebook,
+                    anchor_ids.to(dev, non_blocking = anchor_ids.is_pinned()).contiguous(),
+                    tail_lse.view(-1).contiguous() if (tail_lse is not None and opt.enable_tail_lse) else None,
+                    opt.paths,
+                    int(opt.trail_flags),
+                    float(opt.cal.temperature),
+                    float(opt.cal.alpha),
+                    int(opt.stop_tokens[0]),
+                    int(opt.stop_tokens[1]),
+                    bool(force_spine),
+                    bool(opt.enable_fork_opt),
+                    bool(opt.enable_bayes_sam),
+                    out_ids,
+                    out_parent,
+                    out_depth,
+                    out_meta,
+                    opt.trace if opt.enable_calib else None,
+                )
+                return out_ids.unsqueeze(0), out_parent, out_depth, out_meta
+        hint_dev = None
+        if hint_match_len == -1:
+            if (bsz != 1 or tree_size != 16 or hint_tokens is None or hint_tokens.device != dev
+                    or hint_tokens.dtype != torch.int64 or hint_tokens.shape != (16,)
+                    or not hint_tokens.is_contiguous()):
+                raise ValueError("graph hints need batch=1, tree_size=16, 15 int64 tokens and one device length")
+            hint_dev = hint_tokens
+        elif hint_tokens is not None and hint_tokens.numel() > 0 and hint_match_len >= 3:
+            hint_dev = hint_tokens.to(dev, dtype = torch.long, non_blocking = hint_tokens.is_pinned()).contiguous()
+        # Stage-3 int4 selector kernel is single-anchor M=16 without graph hint carrier.
+        sel_fn = (
+            ext.glimmer_dflash2_selector_tree_int4
+            if (flag_fused_norms() and bsz == 1 and tree_size == 16 and hint_match_len != -1
+                and hasattr(ext, "glimmer_dflash2_selector_tree_int4"))
+            else ext.dflash2_selector_tree
+        )
+        sel_fn(
+            unary.float().contiguous(),
+            cands.long().contiguous(),
+            gate.contiguous(),
+            self.pred_codebook,
+            self.succ_codebook,
+            anchor_ids.to(dev, non_blocking = anchor_ids.is_pinned()).contiguous(),
+            float(temp_scale),
+            int(tree_size),
+            bool(force_spine),
+            out_ids,
+            out_parent,
+            out_depth,
+            out_meta,
+            hint_dev,
+            int(hint_match_len),
+        )
+        return out_ids.view(-1, tree_size), out_parent, out_depth, out_meta
 
 
     def _walk(self, hidden, gate, unary, cands, anchor_ids, return_confidence, cuda):

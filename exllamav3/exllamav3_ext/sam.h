@@ -2,6 +2,7 @@
 
 #include <vector>
 #include <cstdint>
+#include <array>
 #include <unordered_map>
 #include <pybind11/pybind11.h>
 namespace py = pybind11;
@@ -12,6 +13,7 @@ private:
     std::vector<int32_t> link_;
     std::vector<int32_t> max_len_;
     std::vector<int32_t> min_end_;
+    std::vector<int32_t> last_end_;
     std::vector<int32_t> first_edge_;
 
     std::vector<int32_t> edge_token_;
@@ -47,6 +49,10 @@ public:
     void reset(int64_t reserve_tokens = 0);
     std::pair<int64_t, int64_t> accept(int64_t token);
     std::pair<int64_t, int64_t> accept_tensor(const at::Tensor& tokens);
+    // Returns {recent_start, recent_end, earliest_start, earliest_end} in one incremental pass.
+    std::array<int64_t, 4> accept_tensor_recent(const at::Tensor& tokens);
+    // Read-only suffix query against a frozen history (returns {match_len, match_end}).
+    std::pair<int64_t, int64_t> lookup_suffix(const at::Tensor& query, int64_t limit);
     // Pointer-free immutable graph: links, lengths, ends, CSR offsets/tokens/
     // destinations, and a dense root destination table. All tensors own copies.
     std::vector<at::Tensor> export_csr() const;

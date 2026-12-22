@@ -59,9 +59,9 @@ def _trace_build(m, result, kind):
         print(f" -- BC-{kind}: {'built' if result is not None else 'DECLINED'}"
               f" layer {getattr(m, 'layer_idx', '?')} device {m.device}")
 
-MAX_BSZ = 8
-MAX_QLEN = 16
-MAX_R = MAX_BSZ * MAX_QLEN
+MAX_BSZ = 12
+MAX_QLEN = 64
+MAX_R = 128
 
 def decode_slot_ok(bsz: int, q_len: int) -> bool:
     """Slots of BC_Attention and BC_GatedDeltaNetSplit: batches past MAX_BSZ at shorter queries, with the row
@@ -437,8 +437,10 @@ class BCAttn:
         regimes = (0, 1) if self.qsa else (0,)
         if self.hot is None:
             for r in regimes:
-                for b, q in ((1, 1), (MAX_BSZ, MAX_QLEN)):
+                for b, q in ((1, 1), (1, MAX_QLEN), (MAX_BSZ, MAX_R // MAX_BSZ)):
                     self._configure(b, q, True, r)
+            if self._glimmer_tc_attn(1, 16):
+                self._configure(1, 16, True, 0)
             return
         slots = []
         caps = self.static_caps
@@ -458,6 +460,44 @@ class BCAttn:
         for b, q, r in sorted(slots, key = lambda s: -s[0] * s[1]):
             self._configure(b, q, True, r)
 
+    def _glimmer_tc_attn(self, bsz: int, q_len: int) -> bool:
+        """Pure-CUDA sm_86 double-buffered TC Tree-16 attention (EXL3_GLIMMER_TC_ATTN=1).
+        Bypasses Triton JIT completely on all 52 Muse-Glimmer-1.5 layers (39 SWA + 13 Global Q4)."""
+        from ...util.glimmer_overfit_glue import flag_tc_attn
+        if not (
+            bsz == 1 and q_len == 16 and not ROCM and getattr(ext, "HAS_ASTRA86", False)
+            and flag_tc_attn()
+            and (
+                os.getenv("EXL3_DFLASH2_TREE", "0") not in ("0", "", "false", "False")
+                or os.getenv("EXL3_OPT_TREE", "0") not in ("0", "", "false", "False")
+                or os.getenv("EXL3_DFLASH2_OPT_TREE", "0") not in ("0", "", "false", "False")
+            )
+            and self.hot is None
+            and not (self.qsa or self.clip or self.kv_conv or self.per_query or self.use_k_as_v)
+            and self.sinks is None and not self.softcap and self.gate_mode == 2 and PAGE_SIZE == 256
+            and self.num_q_heads == 32 and self.num_kv_heads == 2 and self.hidden_size == 6656
+            and self.head_dim == self.v_head_dim == 128
+            and abs(self.sm_scale - 3.87 / math.sqrt(128)) < 1e-7
+            and torch.cuda.get_device_capability(self.device) == (8, 6)
+            and _get_sm_count(self.device) == 68
+        ):
+            return False
+        m = self.module
+        if not (
+            getattr(m.q_norm, "unweighted", False) and getattr(m.k_norm, "unweighted", False)
+            and m.q_norm_tensor is not None and m.k_norm_tensor is not None and m.v_norm is None
+            and m.norm_eps == 1e-5 and m.norm_constant_bias == 0
+        ):
+            return False
+        r = m.rope
+        if self.quant:
+            return self.k_bits == self.v_bits == 4 and self.window_size == -1 and r is None
+        return (
+            self.window_size == 2047 and r is not None and int(r.rope_settings.rope_style) == 2
+            and r.rope_settings.rotate_dims == 1 and r.inv_freq.numel() == 64 and r.attn_factor == 1
+            and not r.llama_4_scaling_beta
+        )
+
     def _dense_geometry(self, bsz: int, q_len: int):
         import triton
         from .triton_paged import decode_row_layout
@@ -468,6 +508,8 @@ class BCAttn:
         programs = bsz * kvh * h_blocks
         target = 2 * _get_sm_count(self.device)
         splits_cap = max(1, min(target // programs, 128))
+        if self._glimmer_tc_attn(bsz, q_len):
+            splits_cap = 17 if not self.quant or self.max_pages <= 16 else (34 if self.max_pages <= 128 else 68)
         return hd_pad, block_n, split_warps, split_stages, block_rows, programs, splits_cap
 
     def _partial_sizes(self, bsz: int, q_len: int, regime: int) -> tuple[int, int]:
@@ -506,11 +548,13 @@ class BCAttn:
             combine_subtiles,
             decode_row_layout,
             _paged_attn_decode_split_kernel,
+            _paged_attn_decode_split_kernel_tree,
             _paged_attn_decode_combine_kernel,
             _paged_attn_decode_split_kernel_pq,
             _paged_attn_decode_combine_kernel_pq,
             _paged_kv_update_kernel,
             _normalize_window,
+            get_tree_meta,
         )
 
         dev = self.device
@@ -545,6 +589,29 @@ class BCAttn:
             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
         )
         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
+        packed_meta = getattr(self, "packed_meta", None)
+        if packed_meta is not None and (self.per_query or self.qsa or self.hot is not None or self.sinks is not None or not causal):
+            raise RuntimeError("unsupported packed attention features")
+        tree_env_raw = os.environ.get("EXL3_DFLASH2_TREE", "0")
+        tree_env_on = (
+            tree_env_raw not in ("0", "", "false", "False")
+            or os.environ.get("EXL3_OPT_TREE", "0") not in ("0", "", "false", "False")
+            or os.environ.get("EXL3_DFLASH2_OPT_TREE", "0") not in ("0", "", "false", "False")
+        )
+        tree_qlen_ok = (q_len == 16) or (tree_env_raw == "32" and q_len == 32)
+        use_tree = packed_meta is not None or (
+            tree_env_on
+            and bsz == 1 and tree_qlen_ok
+            and causal
+            and not self.per_query
+            and not self.qsa
+            and self.hot is None
+        )
+        # C3 / H7: single explicit CUDA tree predicate (overfit/astra86 TC tree), never used for packed_meta.
+        cuda_tree = (packed_meta is None) and use_tree and regime == 0 and self._glimmer_tc_attn(bsz, q_len)
+        if use_tree:
+            split_kernel = _paged_attn_decode_split_kernel_tree
+            sig["sinks"] = "*i32"
         if self.per_query:
             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
             rb = self.module.rel_bias
@@ -565,8 +632,10 @@ class BCAttn:
                 SINK_ROWS = True, REL_EXTENT = rb.extent,
                 D_REL = d_rel, D_REL_PAD = d_rel_pad, T_W = t_w,
             )
-        k_split = _compile_kernel(dev, split_kernel, sig, consts, split_warps, split_stages,
-                                  pointer_range_32 = self._pointer_range_32())
+        k_split = None if cuda_tree else _compile_kernel(
+            dev, split_kernel, sig, consts, split_warps, split_stages,
+            pointer_range_32 = self._pointer_range_32(),
+        )
 
         sig_c = {
             "partial_o": "*fp32:16", "partial_ml": "*fp32:16", "out": "*fp16:16", "h32": "*fp16:16",
@@ -592,11 +661,13 @@ class BCAttn:
                 SINK_ROWS = self.per_query,
                 HAS_GATE = self.gate_mode in (2, 3),
             )
-        k_combine = _compile_kernel(dev, combine_kernel, sig_c, consts_c, 4, 1, pointer_range_32 = ROCM)
-        k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
+        k_combine = None
+        if not cuda_tree:
+            k_combine = _compile_kernel(dev, combine_kernel, sig_c, consts_c, 4, 1, pointer_range_32 = ROCM)
+            k_combine.grid_y = (block_rows // rows_sub) * (hd_pad // d_sub)
 
         k_update = None
-        if not self.quant:
+        if not self.quant and not cuda_tree:
             # v is kv[1] at byte offset R * kvh * hd * 2: 16-byte aligned whenever hd % 8 == 0
             v_t = "*fp16:16" if hd % 8 == 0 else "*fp16"
             sig_u = {
@@ -660,6 +731,9 @@ class BCAttn:
             block_n, splits_cap, programs,
             xp, yp,
         )
+        if use_tree:
+            meta = packed_meta if packed_meta is not None else get_tree_meta(dev, q_len)
+            self.bc.set_slot_tree_meta(bsz, q_len, regime, meta)
 
         if self.qsa:
             self._configure_qsa(bsz, q_len, regime)
@@ -988,6 +1062,11 @@ class BCAttn:
             regime = 2
         if self.hot is not None and not self._hot_serves(bsz, q_len, regime):
             return None
+        if (
+            causal and self._glimmer_tc_attn(bsz, q_len) and inv_freq is not None
+            and (inv_freq.numel() != 64 or inv_freq.dtype != torch.float or not inv_freq.is_contiguous())
+        ):
+            return None
 
         # The captured graph freezes the inv_freq table geometry (table flag, stride, partial
         # head dim) and the causality of the attention kernels, so either changing means
@@ -1138,9 +1217,9 @@ def _module_eligible(m, split_inputs: bool = False):
         bc_attn_enable and
         _qsa_module_eligible(m) and
         _inkling_stages_eligible(m, split_inputs) and
-        # NoPE is supported (the rope stage is skipped), but the head norms run inside the rope
-        # kernel, so a norm-only module without rope has nowhere to apply them
-        (m.rope is not None or m.q_norm is None or clip) and
+        # NoPE + head RMSNorm is now supported directly inside BC_Attention::run_gr (graphs all 13
+        # Muse Glimmer 1.5 global full_attention layers on Windows WDDM, saving ~156 eager launches/step!)
+        (m.rope is not None or m.q_norm is None or m.q_norm_tensor is not None or clip) and
         # Gates: interleaved, full and headwise are all graphed; the headwise (always-fp16)
         # projection runs as a captured cublas gemm over the statically staged input, so it
         # needs a weight that passes the fp16-gate checks

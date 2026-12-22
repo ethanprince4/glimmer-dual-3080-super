@@ -746,12 +746,12 @@ class Attention(Module):
         # active decode falls through to the pairwise bundles below, which add the delta
         # onto their output directly.
         if (
-            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
+            self.multi_qkv is not None and bsz * q_len <= 64 and not (use_lora and self._lora_qkvg)
         ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
-        if self.multi_qg is None or bsz * q_len > 32:
+        if self.multi_qg is None or bsz * q_len > 64:
             q = self.q_proj.forward(x, params)
             if self.interleaved_gate:
                 if self.head_dim % 8 == 0 and q.dtype == torch.half:
@@ -805,7 +805,7 @@ class Attention(Module):
                 self.q_proj.apply_lora(xf, q.view(bsz * q_len, -1))
                 self.g_proj.apply_lora(xf, g.view(bsz * q_len, -1))
 
-        if self.multi_kv is None or bsz * q_len > 32:
+        if self.multi_kv is None or bsz * q_len > 64:
             k = self.k_proj.forward(x, params)
             v = self.v_proj.forward(x, params) if not self.use_k_as_v else k
 
@@ -1120,9 +1120,14 @@ class Attention(Module):
         layer = cache if isinstance(cache, CacheLayer) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
         # One graph instance per cache layer and input form
         key = id(layer) if xk is None else (id(layer), split_form(x, xk, xv))
+        tree = params.get("packed_tree")
+        if tree is not None:
+            key = (key, tree.buffers[x.device].data_ptr())
         bca = self.bc_attn.get(key)
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_attn(self, layer, split_inputs = xk is not None) or False)
+            if bca and tree is not None:
+                bca.packed_meta = tree.buffers[x.device]
         if bca is False:
             return None
         return bca.step(
@@ -1246,6 +1251,9 @@ class Attention(Module):
         seqlen: int,
         params: dict,
     ):
+        if "packed_tree" in params:
+            from ..generator.packed_tree import attention
+            return attention(self, x, params, sliding=False)
         cache = params.get("cache")
         # In TP child processes the cache param arrives as an opaque id; resolve it to the local split
         # CacheLayer before anything (like the BC-attn graph path) inspects it
@@ -1286,6 +1294,9 @@ class Attention(Module):
                                   host_seqlens = qsa_seqlens_cpu)
             if o is not None:
                 return o
+
+        if "_native_swa" in params:
+            raise RuntimeError("native Tree-16 requires BC global attention")
 
         # Subdivide long cached causal prefill chunks into bounded row blocks, advancing
         # cache_seqlens / positions across blocks so Q/K/V/G/O (and QSA indexer) scratch stays

@@ -11,6 +11,8 @@ from ..modules.arch_specific.dflash import DFlashInputLayer
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
 from ..util.device_copy import to_device
+from ..ext import exllamav3_ext as ext
+from ..util.glimmer_overfit_glue import flag_fused_norms, GlimmerDFlash2FusedKVUpdater
 import weakref
 
 from ..util.tensor import get_for_device
@@ -148,24 +150,32 @@ def dflash_update_kv_from_target(
     # May update a few redundant tokens when batching, but we'd never draft longer than the cache length
     if lengths is not None:
         max_length = max(lengths)
+        if max_length <= 0:
+            return
         target_hidden = [t[:, :max_length] for t in target_hidden]
+    else:
+        max_length = int(target_hidden[0].shape[1])
 
-    # Ensure all state snapshots are on the same device
+    # Ensure all state snapshots are on the same device. If taps arrived via async_p2p_bridge,
+    # insert a GPU-side stream wait (zero CPU sync; transfers already completed behind GPU compute).
     device = model.input_layer.device
+    if device is not None and torch.device(device).type == "cuda" and hasattr(ext, "async_bridge_wait_all"):
+        ext.async_bridge_wait_all(7, torch.device(device).index)
     for i in range(len(target_hidden)):
         target_hidden[i] = to_device(target_hidden[i], device)
 
-    # Projection concatenated states to hidden size, once; or the stacked taps, for per-layer contexts
-    layer_context = getattr(model, "layer_context", None)
-    if layer_context is None:
-        target_hidden = torch.cat(target_hidden, dim = -1)
-        target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
-        target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
-    else:
-        target_hidden = torch.stack(target_hidden, dim = 2)
-
-    bsz, target_seqlen = target_hidden.shape[:2]
-    params["target_hidden_cc"] = target_hidden
+    # SAM-32/64 & Tree-32 / 2-Hop can accept 17..64 tokens in one pass. Chunk in <=16-row slices
+    # so every slice hits the 4-launch GlimmerDFlash2FusedKVUpdater and advances SWA rings cleanly.
+    if max_length > 16:
+        base_seqlens = params["cache_seqlens"]
+        for c0 in range(0, max_length, 16):
+            c1 = min(c0 + 16, max_length)
+            sub_hidden = [t[:, c0:c1].contiguous() for t in target_hidden]
+            sub_lengths = None if lengths is None else [max(0, min(l - c0, c1 - c0)) for l in lengths]
+            sub_params = dict(params)
+            sub_params["cache_seqlens"] = base_seqlens + c0
+            dflash_update_kv_from_target(model, sub_hidden, cache, sub_params, sub_lengths)
+        return
 
     # Sliding-window layers kept as recurrent states (SlidingAttention, swa_full off) take their
     # rows into the window rings at the batch rows' positions; the rest go to the paged cache
@@ -174,7 +184,67 @@ def dflash_update_kv_from_target(
     if rsg is not None:
         swa_layer = next((l for l in model.attn_modules if isinstance(l, SlidingAttention)), None)
         if swa_layer is not None:
-            ring_plan = swa_layer.plan_state_rows(rsg, params["cache_seqlens"].tolist(), lengths, target_seqlen)
+            ring_plan = swa_layer.plan_state_rows(rsg, params["cache_seqlens"].tolist(), lengths, target_hidden[0].shape[1])
+
+    # Fast 4-launch fused DFlash-2 KV update (zero torch.cat, 10-matrix K=6 mgemm, 1-launch all-5 RoPE+ring write)
+    layer_context = getattr(model, "layer_context", None)
+    if (
+        layer_context is None
+        and GlimmerDFlash2FusedKVUpdater.eligible(model, rsg, ring_plan, target_hidden, ext)
+    ):
+        slot, pos0, cache_pos, n_write, _ = ring_plan[0]
+        if 1 <= n_write <= 16:
+            cache_obj = rsg[0].cache
+            upd_map = getattr(model, "_glimmer_kv_updaters", None)
+            if upd_map is None:
+                upd_map = model._glimmer_kv_updaters = {}
+            upd_key = (id(cache_obj), slot)
+            updater = upd_map.get(upd_key)
+            if updater is None:
+                updater = upd_map[upd_key] = GlimmerDFlash2FusedKVUpdater(model, cache_obj, ext, max_seqlen = 16, slot = slot)
+            updater.update(target_hidden, n_write, pos0, cache_pos)
+            SlidingAttention.commit_state_rows(rsg, ring_plan)
+            return
+
+    # Projection concatenated states to hidden size, once; or the stacked taps, for per-layer contexts
+    if layer_context is None:
+        if (
+            flag_fused_norms() and hasattr(ext, "glimmer_dflash2_fc_5tap_rmsnorm")
+            and len(target_hidden) == 5
+            and target_hidden[0].is_cuda and target_hidden[0].dim() == 3
+            and target_hidden[0].shape[0] == 1 and 1 <= target_hidden[0].shape[1] <= 16
+            and target_hidden[0].shape[2] == 6656
+            and target_hidden[0].dtype in (torch.half, torch.float)
+            and getattr(model.input_layer.proj, "quant_type", None) == "exl3"
+            and getattr(model.input_layer.proj.inner, "mul1", False)
+            and model.input_layer.proj.inner.bias is None
+            and model.input_layer.proj.inner.trellis.shape == (2080, 416, 80)
+            and model.input_layer.norm.constant_bias == 0.0
+            and model.input_layer.norm.constant_scale == 1.0
+            and model.input_layer.norm.weight is not None
+        ):
+            m_taps = target_hidden[0].shape[1]
+            fc_in = model.input_layer.proj.inner
+            fc_xh = torch.empty((m_taps, 33280), dtype = torch.half, device = device)
+            out_h = torch.empty((1, m_taps, 6656), dtype = torch.half, device = device)
+            ext.glimmer_dflash2_fc_5tap_rmsnorm(
+                target_hidden[0].contiguous(), target_hidden[1].contiguous(),
+                target_hidden[2].contiguous(), target_hidden[3].contiguous(),
+                target_hidden[4].contiguous(),
+                fc_in.trellis, fc_in.suh, fc_in.svh,
+                model.input_layer.norm.weight.data, fc_xh, out_h,
+                float(model.input_layer.norm.rms_norm_eps),
+            )
+            target_hidden = out_h
+        else:
+            target_hidden = torch.cat(target_hidden, dim = -1)
+            target_hidden = model.input_layer.proj.forward(target_hidden, {}, out_dtype = torch.half)
+            target_hidden = model.input_layer.norm.forward(target_hidden, {}, out_dtype = torch.half)
+    else:
+        target_hidden = torch.stack(target_hidden, dim = 2)
+
+    bsz, target_seqlen = target_hidden.shape[:2]
+    params["target_hidden_cc"] = target_hidden
 
     # Update KV layers
     for idx, layer in enumerate(model.attn_modules):

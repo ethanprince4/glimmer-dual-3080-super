@@ -1,8 +1,11 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 from ..util.tensor import to2
 from ..util.device_copy import to_device
+from ..ext import exllamav3_ext as ext
+from ..util.glimmer_overfit_glue import flag_fused_norms, glimmer_sandwich
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
 from .hyperconnections import HyperConnection, GatedResidual, hc_flush
@@ -169,6 +172,13 @@ class TransformerBlock(Module):
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
         y_resid_ar = None  # pending attn all_reduce contribution when fused with mlp_norm
         backend = params.get("backend")
+        fuse_norms = (
+            flag_fused_norms() and getattr(self, "glimmer_target", False)
+            and "forward" not in vars(self)
+        )
+        pre_mlp = None
+        fused_tap = None
+        next_pre = params.pop("_glimmer_next_norm", None) if fuse_norms else None
 
         # Previous block's MLP output whose residual add (and optionally TP all_reduce) is folded into
         # this block's input norm (forward_ls / mp_model_forward sets resid_defer when the next module
@@ -211,6 +221,8 @@ class TransformerBlock(Module):
                 y = backend.all_reduce_resid_rmsnorm(pending, x, self.attn_norm, pending_ar, out_dtype = torch.half)
             elif fuse_in:
                 y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
+            elif fuse_norms and "_glimmer_normed" in params:
+                y = params.pop("_glimmer_normed")
             elif self.attn_norm:
                 y = self.attn_norm.forward(x, params, out_dtype = torch.half)
             else:
@@ -267,7 +279,13 @@ class TransformerBlock(Module):
                         y = self.attn_post_norm.forward(y, params, out_dtype = torch.float)
                     x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
                 elif self.attn_post_norm:
-                    self.attn_post_norm.forward(y, params, residual = x)
+                    ran_sw = False
+                    if fuse_norms and self.mlp is not None and self.mlp_norm is not None and not self.mlp_hc:
+                        ran_sw, pre_mlp, _ = glimmer_sandwich(
+                            ext, x, y, self.attn_post_norm, self.mlp_norm, params, export_tap = False
+                        )
+                    if not ran_sw:
+                        self.attn_post_norm.forward(y, params, residual = x)
                 elif self.mlp is not None and self.mlp_norm is not None and self.mlp_norm.can_fuse_residual(x, y):
                     y_resid = y
                 else:
@@ -286,7 +304,9 @@ class TransformerBlock(Module):
                     params["residual"] = alt_resid
             else:
                 params["residual"] = alt_resid if (self.attn is not None and alt_resid is not None) else x
-                if y_resid_ar is not None:
+                if pre_mlp is not None:
+                    y = pre_mlp
+                elif y_resid_ar is not None:
                     y = backend.all_reduce_resid_rmsnorm(y_resid, x, self.mlp_norm, y_resid_ar, out_dtype = torch.half)
                 elif y_resid is not None:
                     y = self.mlp_norm.forward(y_resid, params, out_dtype = torch.half, residual_in = x)
@@ -328,7 +348,19 @@ class TransformerBlock(Module):
                     y = self.mlp_post_norm.forward(y, params, out_dtype = torch.float)
                 x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
             elif self.mlp_post_norm:
-                self.mlp_post_norm.forward(y, params, residual = x)
+                ran_sw = False
+                if (
+                    fuse_norms and self.layer_scalar_f is None
+                    and (out_dtype or self.out_dtype) in (None, x.dtype)
+                ):
+                    can_tap = bool(export_state and (not self.attn_hc or self.hc_leave))
+                    ran_sw, ready, fused_tap = glimmer_sandwich(
+                        ext, x, y, self.mlp_post_norm, next_pre, params, export_tap = can_tap
+                    )
+                    if ran_sw and ready is not None:
+                        params["_glimmer_normed"] = ready
+                if not ran_sw:
+                    self.mlp_post_norm.forward(y, params, residual = x)
             elif (
                 params.get("resid_defer") and "forward" not in self.__dict__ and
                 not export_state and self.layer_scalar_f is None and
@@ -370,12 +402,32 @@ class TransformerBlock(Module):
                 x_ = self.attn_hc.export_state(x)
             else:
                 x_ = x.mean(dim = 2)
-            if x_.dtype == torch.half:
-                s.append(x_.clamp_(-65504.0, 65504.0))
+            if fused_tap is not None:
+                x_exp = fused_tap
+            elif x_.dtype == torch.half:
+                x_exp = x_.clamp(-65504.0, 65504.0)
             else:
-                x_ = x_.half()
-                x_.clamp_(-65504.0, 65504.0)
-                s.append(x_)
+                x_exp = x_.half()
+                x_exp.clamp_(-65504.0, 65504.0)
+            # Zero-stall async portable-pinned transfer of DFlash-2 taps from GPU 0 -> GPU 1
+            # overlapped while GPU 0 computes remaining layers (2..K-1) and GPU 1 runs K..51!
+            tap_dst = params.get("async_tap_target_device")
+            if (
+                tap_dst is not None
+                and x_exp.is_cuda
+                and x_exp.device != tap_dst
+                and x_exp.numel() * x_exp.element_size() <= (4 << 20)
+                and hasattr(ext, "async_bridge_send_slot")
+            ):
+                tap_slot = len(s)
+                if tap_slot < 7:
+                    dst_buf = torch.empty_like(x_exp, device = tap_dst)
+                    ext.async_bridge_send_slot(tap_slot, x_exp.contiguous(), dst_buf)
+                    s.append(dst_buf)
+                else:
+                    s.append(x_exp)
+            else:
+                s.append(x_exp)
 
         if self.layer_scalar_f is not None:
             hc_flush(params)

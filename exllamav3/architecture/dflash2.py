@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 import weakref
 
@@ -14,6 +15,8 @@ from ..cache.recurrent_util import prepare_for_recurrence
 from .dflash import DFlashConfig, dflash_update_kv_from_target
 from ..util.tensor import get_for_device
 from ..util.device_copy import to_device
+from ..ext import exllamav3_ext as ext
+from ..util.glimmer_overfit_glue import eligible_head_6bit, compact_draft_head
 
 # DFlash2 draft model: the DFlash encoder (fc + hidden_norm over the concatenated target taps)
 # and SWA/GQA layers, with grouped dynamic convolutions around every attention/MLP sublayer and
@@ -363,12 +366,43 @@ class DFlash2Model(Model):
         # any dflash_config output_multiplier / final_logit_softcapping itself. Bypass target
         # pre_scale whenever present so unary logits are never compressed or double-scaled relative
         # to the selector's pairwise dot product (and bypass target softcap alongside it).
-        raw_unscaled = getattr(lm, "pre_scale", 1.0) != 1.0
+        raw_unscaled = (
+            os.environ.get("EXL3_DFLASH2_RAW_HEAD", "1") != "0"
+            and getattr(lm, "pre_scale", 1.0) != 1.0
+        )
         if raw_unscaled:
             raw = True
             head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
         else:
             head_params = {"head_raw_logits": True} if raw else {}
+        tree_size = int(params.get("dflash2_tree_size", 0))
+        packed = bool(params.get("dflash2_packed", False))
+        want_tree = (
+            (state.shape[1] == 16 and packed)
+            or (state.shape[0] == 1 and state.shape[1] == 16 and tree_size in (16, 32))
+        )
+        # Quadrature sampling-temperature calibration: T_eff = sqrt(T0^2 + (alpha_T * T_job)^2)
+        t0_default = 1.65 if raw_unscaled else 0.35
+        has_explicit_temp = "dflash2_tree_temp" in params
+        if has_explicit_temp:
+            tree_temp = float(params["dflash2_tree_temp"])
+        elif not packed:
+            t_job = float(params.get("dflash2_sampler_temp", 0.0))
+            pre_scale = float(getattr(lm, "pre_scale", 1.0)) if raw_unscaled else 1.0
+            alpha_t = 0.82 / max(pre_scale, 1e-4)
+            tree_temp = (t0_default * t0_default + (alpha_t * t_job) ** 2) ** 0.5 if t_job > 1e-4 else t0_default
+        else:
+            tree_temp = t0_default
+        tree_spine = bool(params.get("dflash2_tree_spine", False))
+        hint_tokens = params.get("dflash2_hint_tokens")
+        hint_match_len = int(params.get("dflash2_hint_match_len", 0))
+        # C10 / H4: Gate OPT-Tree V3 & ZE Margin temperature/scale calibration strictly on not packed.
+        opt_policy = params.get("dflash2_opt") if (want_tree and not packed) else None
+        if opt_policy is not None:
+            opt_policy.configure_temperature(tree_temp, force_fixed = has_explicit_temp)
+            if hasattr(opt_policy, "configure_ze_scale"):
+                ze_pre = float(getattr(lm, "pre_scale", 1.0)) if raw_unscaled else 1.0
+                opt_policy.configure_ze_scale(raw_unscaled = raw_unscaled, pre_scale = ze_pre)
         # The head's padding rows are not tokens (Inkling2 pads 200058 ids to 201024)
         vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
         if target.loaded_tp:
@@ -400,6 +434,18 @@ class DFlash2Model(Model):
                 head_softcap = not raw, head_pre_scale = not raw_unscaled, vocab_size = vocab_size,
             )
             if cands.shape[-1] == self.selector.top_k:
+                if want_tree and not packed:
+                    out, t_parent, t_depth, t_meta = self.selector.tree16_candidates(
+                        to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                        temp_scale = tree_temp, tree_size = tree_size, force_spine = tree_spine,
+                        hint_tokens = hint_tokens, hint_match_len = hint_match_len,
+                        opt = opt_policy,
+                    )
+                    params["dflash2_tree_parent"] = t_parent
+                    params["dflash2_tree_depth"] = t_depth
+                    params["dflash2_tree_meta"] = t_meta
+                    params["dflash2_tree_n"] = tree_size
+                    return out
                 out, confidence = self.selector.walk_candidates(
                     to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
                     return_confidence = export_conf,
@@ -408,19 +454,66 @@ class DFlash2Model(Model):
                     params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
                 return out
         lm_params = dict(params, **head_params) if raw else params
-        logits = lm.prepare_for_device(state.half(), lm_params)
-        logits = lm.forward(logits, lm_params)
+        # Noncausal draft attention still sees all 16 positions. Only project reachable depths.
+        state_pred = state[:, 1:tree_size if packed else None].half().contiguous()
+        head_input = lm.prepare_for_device(state_pred, lm_params)
+        # H4: compact_draft_head assumes single-anchor 16 rows and does not produce tail_lse;
+        # gate strictly on not packed and no tail_lse / ZE Margin requirement.
+        needs_tail_lse = (
+            opt_policy is not None
+            and (getattr(opt_policy, "enable_tail_lse", False) or getattr(opt_policy, "ze_active", False))
+        )
+        if (
+            want_tree and not packed and not needs_tail_lse
+            and raw_unscaled and not flag and vocab_size == 202048
+            and self.selector.top_k == 16 and eligible_head_6bit(lm, head_input, lm_params)
+        ):
+            compact = compact_draft_head(
+                ext, lm, head_input, 16, scale = self.config.output_multiplier, cap = topk_cap
+            )
+            if compact is not None:
+                unary, cands = compact
+                out, t_parent, t_depth, t_meta = self.selector.tree16_candidates(
+                    to_device(state_pred, dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                    temp_scale = tree_temp, tree_size = tree_size, force_spine = tree_spine,
+                    hint_tokens = hint_tokens, hint_match_len = hint_match_len,
+                    opt = opt_policy,
+                )
+                params["dflash2_tree_parent"] = t_parent
+                params["dflash2_tree_depth"] = t_depth
+                params["dflash2_tree_meta"] = t_meta
+                params["dflash2_tree_n"] = tree_size
+                return out
+        logits = lm.forward(head_input, lm_params)
         if flag == "probe":
-            full_ids = torch.argmax(logits[:, 1:, :vocab_size], dim = -1)
-            sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
+            full_ids = torch.argmax(logits[..., :vocab_size], dim = -1)
+            sparse_ids, _ = sh.argmax(lm.prepare_for_device(state_pred, params))
             sh.record_probe(full_ids, sparse_ids)
+        if want_tree:
+            out, t_parent, t_depth, t_meta = self.selector.tree16_block(
+                to_device(state_pred, dev), to_device(logits, dev), anchor,
+                temp_scale = tree_temp,
+                vocab_size = vocab_size,
+                scale = self.config.output_multiplier,
+                softcap = topk_cap,
+                tree_size = tree_size,
+                force_spine = tree_spine,
+                hint_tokens = hint_tokens,
+                hint_match_len = hint_match_len,
+                opt = opt_policy,
+            )
+            params["dflash2_tree_parent"] = t_parent
+            params["dflash2_tree_depth"] = t_depth
+            params["dflash2_tree_meta"] = t_meta
+            params["dflash2_tree_n"] = tree_size
+            return out
         # [anchor, path...] and [0, score...] straight from the selector, in the block layout
         # the generator consumes. The head's padded width, the output multiplier and the
         # softcap (Gemma-class targets) are handled inside the selector's top-k. The state
         # (draft's last block) and the logits (target's head) may sit on other devices than
         # the selector: to_device bounces pairs with a broken peer path through the host
         out, confidence = self.selector.walk_block(
-            to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
+            to_device(state_pred, dev), to_device(logits, dev), anchor,
             return_confidence = export_conf,
             vocab_size = vocab_size,
             scale = self.config.output_multiplier,
@@ -428,6 +521,113 @@ class DFlash2Model(Model):
         )
         if export_conf:
             params["draft_conf"] = self._cap_conf(confidence, cap if after else 0.0)
+        return out
+
+
+    def extract_hop_candidates(
+        self,
+        state: torch.Tensor,
+        params: dict,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+        """Project one 16-row DFlash-2 draft block into (state_pred, unary, cands, spine_ids, spine_conf)
+        for Adaptive 2-Hop Chained DFlash-2 & Tree-32 construction."""
+        target = self.attached_model()
+        dev = self.selector.device
+        anchor = get_for_device(params, "dflash2_anchor_ids", dev)[:, -1]
+        cap = self.config.final_logit_softcapping or 0.0
+        after = getattr(self.config, "selector_softcap_mode", "before_correction") == "after_correction"
+        raw = after or cap > 0.0
+        topk_cap = 0.0 if after else cap
+        lm = target.modules[target.logit_layer_idx]
+        raw_unscaled = (
+            os.environ.get("EXL3_DFLASH2_RAW_HEAD", "1") != "0"
+            and getattr(lm, "pre_scale", 1.0) != 1.0
+        )
+        if raw_unscaled:
+            raw = True
+            head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
+        else:
+            head_params = {"head_raw_logits": True} if raw else {}
+        vocab_size = getattr(target.config, "unpadded_vocab_size", None) or target.config.vocab_size
+        lm_params = dict(params, **head_params) if raw else params
+        state_pred = state[:, 1:].half().contiguous()
+        head_input = lm.prepare_for_device(state_pred, lm_params)
+
+        unary = cands = None
+        if (
+            raw_unscaled and vocab_size == 202048
+            and self.selector.top_k == 16 and eligible_head_6bit(lm, head_input, lm_params)
+        ):
+            compact = compact_draft_head(
+                ext, lm, head_input, 16, scale = self.config.output_multiplier, cap = topk_cap
+            )
+            if compact is not None:
+                unary, cands = compact
+        if unary is None:
+            logits = lm.forward(head_input, lm_params)
+            if ext.HAS_DFLASH2 and self.selector.top_k in (8, 16, 32) and logits.stride(-1) == 1:
+                bsz, rows = logits.shape[:2]
+                unary = torch.empty((bsz, rows, self.selector.top_k), dtype = torch.float, device = logits.device)
+                cands = torch.empty((bsz, rows, self.selector.top_k), dtype = torch.long, device = logits.device)
+                ext.dflash2_topk(logits, vocab_size, self.config.output_multiplier, topk_cap, unary, cands)
+            else:
+                lf = logits[..., :vocab_size].float() * self.config.output_multiplier
+                if topk_cap > 0.0:
+                    lf = torch.tanh(lf / topk_cap) * topk_cap
+                unary, cands = torch.topk(lf, self.selector.top_k, dim = -1, sorted = False)
+
+        state_dev = to_device(state_pred, dev)
+        unary_dev = to_device(unary, dev)
+        cands_dev = to_device(cands, dev)
+        spine_ids, _ = self.selector.walk_candidates(state_dev, unary_dev, cands_dev, anchor, return_confidence = False)
+        t0 = float(params.get("dflash2_tree_temp", 1.65 if raw_unscaled else 0.35))
+        inv_t = 1.0 / max(t0, 1e-4)
+        probs = torch.softmax(unary_dev.float() * inv_t, dim = -1)
+        spine_conf = float(probs.max(dim = -1).values.mean().item())
+        return state_dev, unary_dev, cands_dev, spine_ids, spine_conf
+
+
+    def build_tree_from_hops(
+        self,
+        states: list[torch.Tensor],
+        unaries: list[torch.Tensor],
+        cands_list: list[torch.Tensor],
+        anchor: torch.Tensor,
+        params: dict,
+        tree_size: int = 32,
+    ) -> torch.Tensor:
+        """Stitch 1-hop (15 rows) or 2-hop (30 rows) candidate blocks into one unified Tree-32."""
+        dev = self.selector.device
+        state_cat = states[0] if len(states) == 1 else torch.cat(states, dim = 1).contiguous()
+        unary_cat = unaries[0] if len(unaries) == 1 else torch.cat(unaries, dim = 1).contiguous()
+        cands_cat = cands_list[0] if len(cands_list) == 1 else torch.cat(cands_list, dim = 1).contiguous()
+        target = self.attached_model()
+        lm = target.modules[target.logit_layer_idx] if getattr(target, "modules", None) else None
+        raw_unscaled = (
+            os.environ.get("EXL3_DFLASH2_RAW_HEAD", "1") != "0"
+            and getattr(lm, "pre_scale", 1.0) != 1.0
+        )
+        t0_default = 1.65 if raw_unscaled else 0.35
+        if "dflash2_tree_temp" in params:
+            tree_temp = float(params["dflash2_tree_temp"])
+        else:
+            t_job = float(params.get("dflash2_sampler_temp", 0.0))
+            pre_scale = float(getattr(lm, "pre_scale", 1.0)) if raw_unscaled else 1.0
+            alpha_t = 0.82 / max(pre_scale, 1e-4)
+            tree_temp = (t0_default * t0_default + (alpha_t * t_job) ** 2) ** 0.5 if t_job > 1e-4 else t0_default
+        out, t_parent, t_depth, t_meta = self.selector.tree16_candidates(
+            state_cat, unary_cat, cands_cat, anchor.to(dev),
+            temp_scale = tree_temp,
+            tree_size = tree_size,
+            force_spine = bool(params.get("dflash2_tree_spine", False)),
+            hint_tokens = params.get("dflash2_hint_tokens"),
+            hint_match_len = int(params.get("dflash2_hint_match_len", 0)),
+            opt = None,
+        )
+        params["dflash2_tree_parent"] = t_parent
+        params["dflash2_tree_depth"] = t_depth
+        params["dflash2_tree_meta"] = t_meta
+        params["dflash2_tree_n"] = tree_size
         return out
 
 
