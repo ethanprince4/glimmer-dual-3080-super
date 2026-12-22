@@ -13,15 +13,23 @@ Measured via [benchmarks/bench_http_fleet.py](benchmarks/bench_http_fleet.py) ag
 - **Target checkpoint:** `Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw`
 - **Drafter checkpoint:** `aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed`
 
-| Workload (Live HTTP SSE) | Wall tok/s | Decode tok/s | Avg TTFT | Notes |
-|---|---:|---:|---:|---|
-| **1-Agent Short Context (`medium` effort)** | **145.2** | **170.4** | ~0.30 s | `edit`: 221 / 292 tok/s, `json`: 162 / 186 tok/s |
-| **1-Agent Short Context (`low` effort)** | **170.7** | **216.5** | ~0.25 s | `edit`: 225 / 346 tok/s, `json`: 253 / 330 tok/s |
-| **1-Agent 52K-Context Warm Cache (512 tok)** | **204.3** | **228.8** | **0.27 s** | 52,224 cached prefix tokens; `O(1)` SAM + graph parking |
-| **1-Agent 52K-Context Cold Prefill** | — | — | **14.6–15.4 s** | ~3,400+ prefill tok/s (`EXL3_PREFILL_FP16_ACC=1`) |
-| **Post-10x Burst → 1-Agent Resume** | **145–170** | **170–216** | **0.31 s** | Graph parking (`EXL3_NATIVE_PARK=1`) skips ~4.5 s recapture |
-| **5-Agents Parallel (`low` effort)** | **268.2** *(53.6/ea)* | **325.3** *(65.1/ea)* | **0.77 s** | Alternating dual-GPU ping-pong fleet (`EXL3_PINGPONG_FLEET=1`) |
-| **10-Agents Parallel (3× sustained bursts)** | **267–271** *(27/ea)* | **306–313** *(31/ea)* | **1.17–1.32 s** | 99/99 requests, 0 errors, post-defrag idle `used_tokens=0` |
+**Short prompts, aggregate HTTP wall tok/s.** Each column is one complete run of the same workload, not the best result per prompt. The benchmark uses a 64-token warm-up, temperature 0 and a 256-token output cap. With one client it pools four sequential requests (code, edit, JSON, prose). With five or ten it divides all completion tokens by elapsed time until the last stream finishes. This includes prompt processing, queueing and streaming. Completion counts include reasoning tokens.
+
+| Reasoning effort | Clients | Previous run | Latest run | Latest per client¹ |
+|---|---:|---:|---:|---:|
+| Medium | 1 | 145.2 | **150.4** | 150.4 |
+| Medium | 5 | 230.3 | **240.7** | 48.1 |
+| Medium | 10 | 261.2 | **264.1** | 26.4 |
+| Low | 1 | 170.7 | **170.9** | 170.9 |
+| Low | 5 | 268.2 | **275.9** | 55.2 |
+| Low | 10 | 270.6 | **291.6** | 29.2 |
+
+¹ Aggregate rate divided by concurrency, not a guarantee for any individual stream. The script also prints a decode estimate that subtracts time to first text; it is not the wall rate.
+
+**Separate checks in the latest run** (43 requests total, no errors or cancellations):
+
+- **52K prefix, low effort:** cold prefill took 15.40 s. Reusing 52,224 cached tokens for the next prompt gave **201.4 wall tok/s** with 0.27 s to first text (512-token cap). The previous warm result was 204.3 wall tok/s.
+- **One client immediately after a 10-client burst:** 0.30 s to first text at medium effort and 0.36 s at low effort. These requests are excluded from the table.
 
 > **Honest caveat:** These numbers are tightly overfit to **Dual RTX 3080 10GB (`sm_86`)** and the **Muse-Glimmer-1.5-30B** architecture (`H=6656`, 52 layers, hybrid SWA + Global attention, DFlash-2 Tree-16). Expect tuning or fallbacks on other GPUs or model shapes.
 
@@ -98,6 +106,8 @@ TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=8 pip install --no-build-isolation -e .
 ### 2. Build the Standalone Native CUDA Drivers
 
 ```bash
+# Set executable permissions even if the checkout did not preserve them.
+chmod +x native_drivers/build_linux.sh scripts/launch-glimmer-super.sh
 CUDA_HOME=/usr/local/cuda-13.4 ./native_drivers/build_linux.sh
 ```
 
