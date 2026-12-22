@@ -15,21 +15,23 @@ Measured via [benchmarks/bench_http_fleet.py](benchmarks/bench_http_fleet.py) ag
 
 **Short prompts, aggregate HTTP wall tok/s.** Each column is one complete run of the same workload, not the best result per prompt. The benchmark uses a 64-token warm-up, temperature 0 and a 256-token output cap. With one client it pools four sequential requests (code, edit, JSON, prose). With five or ten it divides all completion tokens by elapsed time until the last stream finishes. This includes prompt processing, queueing and streaming. Completion counts include reasoning tokens.
 
-| Reasoning effort | Clients | Previous run | Latest run | Latest per client¹ |
+| Reasoning effort | Clients | Before VRAM fix | After VRAM fix | After per client¹ |
 |---|---:|---:|---:|---:|
-| Medium | 1 | 145.2 | **150.4** | 150.4 |
-| Medium | 5 | 230.3 | **240.7** | 48.1 |
-| Medium | 10 | 261.2 | **264.1** | 26.4 |
-| Low | 1 | 170.7 | **170.9** | 170.9 |
-| Low | 5 | 268.2 | **275.9** | 55.2 |
-| Low | 10 | 270.6 | **291.6** | 29.2 |
+| Medium | 1 | 150.4 | **150.8** | 150.8 |
+| Medium | 5 | 240.7 | **258.8** | 51.8 |
+| Medium | 10 | 264.1 | **269.7** | 27.0 |
+| Low | 1 | 170.9 | **170.1** | 170.1 |
+| Low | 5 | 275.9 | **277.6** | 55.5 |
+| Low | 10 | 291.6 | **272.2** | 27.2 |
 
-¹ Aggregate rate divided by concurrency, not a guarantee for any individual stream. The script also prints a decode estimate that subtracts time to first text; it is not the wall rate.
+¹ Aggregate rate divided by concurrency, not a guarantee for any individual stream. The script also prints a decode estimate that subtracts time to first text; it is not the wall rate. Two additional 10-client low-effort bursts after the fix measured 256.9, 287.5 aggregate wall tok/s.
 
-**Separate checks in the latest run** (43 requests total, no errors or cancellations):
+**Separate checks in the post-fix run** (43 requests, no errors or cancellations):
 
-- **52K prefix, low effort:** cold prefill took 15.40 s. Reusing 52,224 cached tokens for the next prompt gave **201.4 wall tok/s** with 0.27 s to first text (512-token cap). The previous warm result was 204.3 wall tok/s.
-- **One client immediately after a 10-client burst:** 0.30 s to first text at medium effort and 0.36 s at low effort. These requests are excluded from the table.
+- **52K prefix, low effort:** cold prefill took 17.37 s (previously 15.40 s). Reusing 52,224 cached tokens gave **201.1 wall tok/s** with 0.27 s to first text (512-token cap; previously 201.4 wall tok/s).
+- **One client immediately after a 10-client burst:** 0.31 s to first text at medium effort and 0.36 s at low effort. These requests are excluded from the table.
+
+**VRAM regression exercise (separate from the timed suite):** issue prompt lengths with `(prompt_tokens - 1) % 256` spanning 1–64, twice each in batches of up to ten. The repeated short final pages previously allowed per-layer graph creation during prefill. All 128 HTTP streams returned the expected answer and normal stop, without allocator mapping warnings or CUDA OOMs. A separate 130,880-token cold request and 130,881-token follow-up both succeeded; the second reused 130,816 tokens.
 
 > **Honest caveat:** These numbers are tightly overfit to **Dual RTX 3080 10GB (`sm_86`)** and the **Muse-Glimmer-1.5-30B** architecture (`H=6656`, 52 layers, hybrid SWA + Global attention, DFlash-2 Tree-16). Expect tuning or fallbacks on other GPUs or model shapes.
 
@@ -81,7 +83,8 @@ Measured via [benchmarks/bench_http_fleet.py](benchmarks/bench_http_fleet.py) ag
    - Splits 2–10 concurrent agents into two cohorts (Lane 0 / Lane 1) ping-ponged across GPU 0 and GPU 1 over 2.13 MB portable pinned host staging (`dual_lane_relay.cu`) — requires **zero P2P** and hides the asymmetric PCIe x4 boundary transfer.
 5. **Production OpenAI Server + Host-RAM KV Tier (`server/`)**
    - `glimmer_fast_server.py`: OpenAI `/v1/chat/completions` (streaming SSE + tool calls + `reasoning_effort`), `/v1/models`, `/health`, `/metrics`.
-   - `direct_loader_glimmer3080.py`: Steady-state-aware `GLIMMER_K_SPLIT=32` allocator balancing GPU0/GPU1 headroom (~944 / ~894 MiB free) to eliminate allocator OOM thrashing.
+   - `direct_loader_glimmer3080.py`: `GLIMMER_K_SPLIT=32` with a cumulative PyTorch reservation limit on each GPU. Leaves 416 MiB of post-load free space outside that budget for native CUDA growth, not a guarantee of 416 MiB remaining free during generation.
+   - `exllamav3/model/model_ls.py`: prompt sections run the native attention and gated MLP kernels without creating per-length CUDA graphs. The thread-local guard is restored even on exceptions; decode still uses graphs.
    - `host_kv_tier.py`: 14 GiB pinned+paged host-RAM KV prefix tier for multi-agent session switching.
    - `glimmer_scheduler.py`, `glimmer_parser.py`, `glimmer_template.py`: Schema-aware tool-call parser, byte-identical multi-agent prefix renderer, and burst-coalescing scheduler.
 
